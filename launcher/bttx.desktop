@@ -1,0 +1,7 @@
+[Desktop Entry]
+Name=BT Transmitter
+Exec=/usr/local/bin/bttx-app
+Terminal=true
+Sysplause=false
+Icon=share/images/cli_100.png
+Type=Application

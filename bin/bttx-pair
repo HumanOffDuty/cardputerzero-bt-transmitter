@@ -1,0 +1,205 @@
+#!/usr/bin/env bash
+# bttx-pair — Bluetooth イヤホンをペアリングして登録する
+#
+#   bttx-pair                              スキャンして一覧から選ぶ
+#   bttx-pair AA:BB:CC:DD:EE:FF            MAC アドレスを直接指定
+#   bttx-pair --wait 180 AA:BB:CC:DD:EE:FF イヤホンがペアリングモードになるまで最大 180 秒待つ
+#
+# 登録先: 一般ユーザーで実行 → ~/.config/bttx/bttx.conf (こちらが優先される)
+#         sudo で実行        → /etc/bttx.conf
+# ランチャーのアプリ (bttx-app) からは p キーで呼び出される。
+set -u
+
+PATH=$PATH:/usr/sbin:/sbin   # rfkill は一般ユーザーの PATH に無い
+
+if [ "$(id -u)" = 0 ]; then
+  CONF=${BTTX_CONF:-/etc/bttx.conf}
+else
+  CONF=${XDG_CONFIG_HOME:-$HOME/.config}/bttx/bttx.conf
+fi
+SCAN_PID=""
+LOG=$(mktemp)
+WAIT=60
+MAC=""
+
+cleanup() {
+  scan_stop
+  exec 3>&- 2>/dev/null
+  rm -f "$LOG"
+}
+die() { echo "bttx-pair: $*" >&2; cleanup; exit 1; }
+trap 'cleanup; exit 130' INT TERM
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --wait) shift; WAIT=${1:-60} ;;
+    -h|--help) sed -n '2,10p' "$0"; exit 0 ;;
+    *) MAC=$1 ;;
+  esac
+  shift
+done
+
+btinfo() { timeout 5 bluetoothctl info "$MAC" 2>/dev/null; }
+is_paired()    { btinfo | grep -q 'Paired: yes'; }
+is_connected() { btinfo | grep -q 'Connected: yes'; }
+# 検索中に見えている機器だけ RSSI (電波強度) が付く = いま検出可能 (ペアリングモード)
+is_visible()   { btinfo | grep -q 'RSSI'; }
+
+# $1 = on (LE とクラシック両方) / bredr (クラシックのみ)
+scan_start() {
+  bluetoothctl --timeout 300 scan "$1" >/dev/null 2>&1 &
+  SCAN_PID=$!
+}
+
+# ペアリングの前に必ず検索を止める。検索しながらだと接続が不安定になるため。
+scan_stop() {
+  if [ -n "$SCAN_PID" ]; then
+    kill "$SCAN_PID" 2>/dev/null
+    wait "$SCAN_PID" 2>/dev/null
+    SCAN_PID=""
+    sleep 1
+  fi
+}
+
+# bluetoothctl を対話モードで開いたままにしてペアリングする。
+# 成否は固定時間で決め打ちせず、実際の状態を見て判定する。
+#
+# 認証係 (エージェント) について:
+#   bluetoothctl は起動時に「確認が必要な」認証係を自動登録し、ペアリング中に
+#   "Confirm passkey ... (yes/no)" と尋ねてくる。答えないと時間切れで AuthenticationFailed になる。
+#   そこで (1) 確認不要の種類 (NoInputNoOutput) で起動し、(2) それでも尋ねられた場合に備えて
+#   待っている間 yes を送り続ける。尋ねられていないときの yes は無効なコマンドとして無視される。
+pair_once() {
+  local i ok=1
+  : > "$LOG"
+  exec 3> >(exec bluetoothctl --agent=NoInputNoOutput >> "$LOG" 2>&1)
+  sleep 2
+  printf 'default-agent\n' >&3
+  sleep 1
+
+  if is_paired; then
+    ok=0
+  else
+    printf 'pair %s\n' "$MAC" >&3
+    i=0
+    while [ "$i" -lt 30 ]; do
+      sleep 1
+      if is_paired; then
+        ok=0
+        break
+      fi
+      if grep -qa -e 'Failed to pair' -e 'not available' "$LOG"; then
+        break
+      fi
+      printf 'yes\n' >&3
+      i=$((i + 1))
+    done
+  fi
+
+  if [ "$ok" = 0 ]; then
+    printf 'trust %s\n' "$MAC" >&3
+    sleep 1
+    if ! is_connected; then
+      printf 'connect %s\n' "$MAC" >&3
+      i=0
+      while [ "$i" -lt 15 ] && ! is_connected; do
+        sleep 1
+        i=$((i + 1))
+      done
+    fi
+  fi
+
+  printf 'quit\n' >&3
+  exec 3>&-
+  sleep 1
+  return "$ok"
+}
+
+fail_reason() {
+  sed 's/\x1b\[[0-9;]*[a-zA-Z]//g; s/\r//g' "$LOG" | grep -a -o -e 'Failed to pair: .*' -e 'Device .* not available' | tail -n1
+}
+
+command -v bluetoothctl >/dev/null 2>&1 || die "bluetoothctl がありません (install.sh を実行してください)"
+
+rfkill unblock bluetooth 2>/dev/null || true
+timeout 10 bluetoothctl power on >/dev/null 2>&1 \
+  || die "Bluetooth を有効にできません"
+
+if [ -z "$MAC" ]; then
+  # ---- 一覧から選ぶ ----
+  echo "イヤホンをペアリングモードにして"
+  echo "ください。15 秒間さがします..."
+  scan_start on
+  sleep 15
+
+  # 名前の無い機器 (名前欄が MAC のまま) は除き、画面に収まる 8 件までに絞る
+  mapfile -t devs < <(bluetoothctl devices 2>/dev/null | sed -n 's/^Device //p' \
+    | grep -Ev ' ([0-9A-Fa-f]{2}-){5}[0-9A-Fa-f]{2}$' | head -n 8)
+  [ "${#devs[@]}" -gt 0 ] || die "機器が見つかりませんでした"
+
+  echo
+  i=1
+  for d in "${devs[@]}"; do
+    printf '%d) %s\n' "$i" "${d#* }"
+    i=$((i + 1))
+  done
+  read -r -p "番号: " n
+  case "$n" in
+    ''|*[!0-9]*) die "番号を入力してください" ;;
+  esac
+  if [ "$n" -lt 1 ] || [ "$n" -gt "${#devs[@]}" ]; then
+    die "範囲外の番号です"
+  fi
+  MAC=${devs[$((n - 1))]%% *}
+  MAC=${MAC^^}
+  scan_stop
+else
+  # ---- MAC 指定: ペアリングモードになるのを待つ ----
+  MAC=${MAC^^}
+  [[ "$MAC" =~ ^([0-9A-F]{2}:){5}[0-9A-F]{2}$ ]] || die "MAC アドレスの形式が正しくありません: $MAC"
+  if ! is_paired; then
+    echo "イヤホンがペアリングモードになるのを"
+    echo "待っています (最大 ${WAIT} 秒)..."
+    scan_start bredr
+    i=0
+    while [ "$i" -lt "$WAIT" ] && ! is_visible; do
+      sleep 2
+      i=$((i + 2))
+    done
+    if ! is_visible; then
+      die "イヤホンが見つかりません。ペアリングモードになっているか確認してください"
+    fi
+    echo "見つかりました。"
+    scan_stop
+  fi
+fi
+
+echo "ペアリング中: $MAC"
+if ! pair_once; then
+  reason=$(fail_reason)
+  echo "1 回目は失敗しました。もう一度試します..."
+  sleep 3
+  if ! pair_once; then
+    reason=${reason:-$(fail_reason)}
+    echo "理由: ${reason:-不明}" >&2
+    die "ペアリングに失敗しました。
+イヤホンをペアリングモードに
+し直して、もう一度試してください"
+  fi
+fi
+
+mkdir -p "$(dirname "$CONF")" || die "$CONF を作成できません"
+if [ -f "$CONF" ] && grep -q '^BT_MAC=' "$CONF"; then
+  sed -i "s/^BT_MAC=.*/BT_MAC=\"$MAC\"/" "$CONF"
+else
+  echo "BT_MAC=\"$MAC\"" >> "$CONF"
+fi
+
+echo "登録しました: $MAC"
+if is_connected; then
+  echo "イヤホンに接続できました。"
+else
+  echo "ペアリング済み・未接続です"
+  echo "(USB をつなぐと自動で接続します)"
+fi
+cleanup

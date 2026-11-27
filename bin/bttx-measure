@@ -1,0 +1,84 @@
+#!/usr/bin/env bash
+# bttx-measure — Bluetooth 送信の「詰まり」を数える (root 不要)
+#
+#   bttx-measure [秒数]      既定 10 秒。転送中に実行する。
+#
+# 仕組み: 送信部 (PipeWire の bluez5 sink) のデバッグログを一時的に有効にし、
+#   - 送信待ち  : 送ろうとしたが送信バッファが満杯だった回数
+#   - 音質調整  : 詰まりを受けて音質 (ビットプール) を下げた回数
+# を数える。送信待ちが多いほど遅延が大きく、音質も落ちている。
+# 結果は 1 行で標準出力に出し、~/.cache/bttx/measure.log にも追記する。
+set -u
+
+SECS=${1:-10}
+case "$SECS" in ''|*[!0-9]*) SECS=10 ;; esac
+
+export XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
+export DBUS_SESSION_BUS_ADDRESS=${DBUS_SESSION_BUS_ADDRESS:-unix:path=$XDG_RUNTIME_DIR/bus}
+
+LOGDIR=${XDG_CACHE_HOME:-$HOME/.cache}/bttx
+mkdir -p "$LOGDIR" 2>/dev/null
+
+wifi_state() {
+  local d found=0
+  for d in /sys/class/rfkill/rfkill*; do
+    [ -r "$d/type" ] || continue
+    [ "$(cat "$d/type")" = wlan ] || continue
+    found=1
+    if [ "$(cat "$d/soft" 2>/dev/null)" = 1 ]; then
+      echo off
+      return 0
+    fi
+  done
+  if [ "$found" = 1 ]; then echo on; else echo none; fi
+}
+
+command -v wpctl >/dev/null 2>&1 || { echo "wpctl がありません"; exit 1; }
+
+# 途中で中断されてもログレベルを元に戻す
+trap 'wpctl set-log-level 2 >/dev/null 2>&1' EXIT
+
+# Bluetooth チップの送信バイト数 (累計) を読む。root 不要。python3 が無ければ空を返す。
+hci_tx_bytes() {
+  python3 - <<'PY' 2>/dev/null
+import fcntl, socket, struct
+fmt = "<H8s6sIB8s3xIIIHHHH10I"
+s = socket.socket(socket.AF_BLUETOOTH, socket.SOCK_RAW, socket.BTPROTO_HCI)
+buf = bytearray(struct.calcsize(fmt))
+fcntl.ioctl(s.fileno(), 0x800448d3, buf, True)   # HCIGETDEVINFO (hci0)
+print(struct.unpack(fmt, bytes(buf))[-1])        # byte_tx
+PY
+}
+
+wpctl set-log-level "spa.bluez5.sink.media:4" >/dev/null 2>&1 || { echo "ログを有効にできません"; exit 1; }
+tx0=$(hci_tx_bytes)
+t0=$(date +%s%N)
+sleep "$SECS"
+tx1=$(hci_tx_bytes)
+t1=$(date +%s%N)
+wpctl set-log-level 2 >/dev/null 2>&1
+
+# 実際に電波へ送り出せた速度 (kbit/s)。詰まると音質を下げるので、この値が小さくなる。
+kbps="-"
+if [ -n "$tx0" ] && [ -n "$tx1" ] && [ "$t1" -gt "$t0" ]; then
+  kbps=$(( (tx1 - tx0) * 8 * 1000000 / (t1 - t0) ))
+fi
+
+lines=$(journalctl --user -u wireplumber --no-pager --since "-$((SECS + 1))s" 2>/dev/null | grep -a 'spa.bluez5.sink.media')
+wait_n=$(printf '%s\n' "$lines" | grep -a -c 'Resource temporarily unavailable')
+reduce_n=$(printf '%s\n' "$lines" | grep -a -c 'reduce bitpool')
+bitpool=$(printf '%s\n' "$lines" | sed -n 's/.*reduce bitpool: *\([0-9]*\).*/\1/p' | tail -n1)
+
+# 判定: 送信待ちも音質調整も無ければ良好。
+# 詰まりが続くと音質を下げきった状態で落ち着き、送信待ちの回数は少なくなる。
+# そのため回数の多少ではなく「1 回でも起きたか」で判定し、送信速度をあわせて表示する。
+if [ "$wait_n" -eq 0 ] && [ "$reduce_n" -eq 0 ]; then
+  verdict="良好"
+else
+  verdict="詰まり"
+fi
+
+echo "送信 ${kbps}kbit/s 待ち${wait_n}回 調整${reduce_n}回 → ${verdict}"
+printf '%s wifi=%s secs=%s kbps=%s wait=%s reduce=%s bitpool=%s verdict=%s\n' \
+  "$(date '+%F %T')" "$(wifi_state)" "$SECS" "$kbps" "$wait_n" "$reduce_n" "${bitpool:--}" "$verdict" \
+  >> "$LOGDIR/measure.log" 2>/dev/null

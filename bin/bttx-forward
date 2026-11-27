@@ -1,0 +1,286 @@
+#!/usr/bin/env bash
+# bttx-forward — USB ホスト (ゲーム機や PC) からの音声を Bluetooth イヤホンへ転送し続ける
+#
+# PipeWire を動かしている一般ユーザーで実行する。
+#   - ランチャーのアプリ (bttx-app) から子プロセスとして起動される
+#   - 常駐モードでは systemd --user サービスとして動く
+# 流れ: USB ホストに認識される → イヤホンに接続 → 低遅延コーデックを選択
+#       → pw-loopback で USB 入力から BT 出力へ転送 → 抜かれたら切断して待機
+#
+# 状態は $XDG_RUNTIME_DIR/bttx/status に書き出す (アプリ画面が読む)。
+set -u
+
+CONF=${BTTX_CONF:-/etc/bttx.conf}
+USER_CONF=${XDG_CONFIG_HOME:-$HOME/.config}/bttx/bttx.conf
+RUN_DIR=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/bttx
+LOOP_PID=""
+CONNECTED_BY_US=0
+FOUND=""
+
+log() { printf 'bttx: %s\n' "$*"; }
+
+# 状態ファイルを書き出す: set_status 状態 [コーデック]
+set_status() {
+  mkdir -p "$RUN_DIR" 2>/dev/null || return 0
+  printf 'STATE=%s\nCODEC=%s\n' "$1" "${2:-}" > "$RUN_DIR/status.tmp" 2>/dev/null \
+    && mv -f "$RUN_DIR/status.tmp" "$RUN_DIR/status" 2>/dev/null
+  return 0
+}
+
+# コマンドを裏で動かして待つ。待っている間でも終了シグナルにすぐ反応できる。
+run() {
+  "$@" &
+  wait "$!"
+}
+
+load_conf() {
+  BT_MAC=""
+  LOW_LATENCY_CODECS="aptx_ll faststream"
+  DISCONNECT_ON_UNPLUG=1
+  LATENCY_MS=20
+  REQUIRE_USB_HOST=1
+  USB_SOURCE_NODE=""
+  UAC_CARD_ID="UAC1Gadget"
+  # shellcheck disable=SC1090
+  [ -r "$CONF" ] && . "$CONF"
+  # ユーザー側の設定 (bttx-pair を sudo なしで実行したときの登録先) が優先
+  # shellcheck disable=SC1090
+  [ -r "$USER_CONF" ] && . "$USER_CONF"
+  BT_MAC=${BT_MAC^^}
+  BT_MAC_US=${BT_MAC//:/_}
+}
+
+# USB ホスト (ゲーム機や PC) に認識されているか
+usb_ready() {
+  [ "$REQUIRE_USB_HOST" = 1 ] || return 0
+  local f
+  for f in /sys/class/udc/*/state; do
+    if [ -r "$f" ] && [ "$(cat "$f" 2>/dev/null)" = configured ]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+bt_connected() {
+  timeout 5 bluetoothctl info "$BT_MAC" 2>/dev/null | grep -q 'Connected: yes'
+}
+
+dump() { pw-dump 2>/dev/null; }
+
+# USB ガジェットの PipeWire 入力ノード名
+find_source() {
+  if [ -n "$USB_SOURCE_NODE" ]; then
+    echo "$USB_SOURCE_NODE"
+    return 0
+  fi
+  local card
+  [ -e "/proc/asound/$UAC_CARD_ID" ] || return 1
+  card=$(readlink "/proc/asound/$UAC_CARD_ID")
+  card=${card#card}
+  dump | jq -r --arg card "$card" '
+    [ .[]
+      | select(.type == "PipeWire:Interface:Node")
+      | (.info.props // {}) as $p
+      | select($p["media.class"] == "Audio/Source")
+      | select((($p["alsa.card"] // $p["api.alsa.pcm.card"] // $p["api.alsa.card"] // "") | tostring) == $card)
+      | $p["node.name"]
+    ] | first // empty'
+}
+
+# イヤホンの PipeWire 出力ノード名
+find_sink() {
+  dump | jq -r --arg mac "$BT_MAC" --arg us "$BT_MAC_US" '
+    [ .[]
+      | select(.type == "PipeWire:Interface:Node")
+      | (.info.props // {}) as $p
+      | select($p["media.class"] == "Audio/Sink")
+      | select((($p["api.bluez5.address"] // "") | ascii_upcase) == $mac
+               or (($p["node.name"] // "") | ascii_upcase | contains($us)))
+      | $p["node.name"]
+    ] | first // empty'
+}
+
+# 使用中のコーデック名
+sink_codec() {
+  dump | jq -r --arg name "$1" '
+    [ .[]
+      | select(.type == "PipeWire:Interface:Node")
+      | (.info.props // {}) as $p
+      | select($p["node.name"] == $name)
+      | ($p["api.bluez5.codec"] // "?")
+    ] | first // "?"'
+}
+
+# 関数 $1 が空でない結果を返すまで最大 $2 秒待つ。結果は FOUND に入る。
+wait_for() {
+  local fn=$1 tries=$2
+  FOUND=""
+  while [ "$tries" -gt 0 ]; do
+    FOUND=$("$fn") || FOUND=""
+    if [ -n "$FOUND" ]; then
+      return 0
+    fi
+    run sleep 1
+    tries=$((tries - 1))
+  done
+  return 1
+}
+
+# イヤホンが対応していれば低遅延コーデックのプロファイルに切り替える。
+# PipeWire は音質優先で選ぶため、aptX LL / FastStream は明示的に選ぶ必要がある。
+select_codec() {
+  [ -n "$LOW_LATENCY_CODECS" ] || return 0
+  local dev id codec idx current
+  dev=$(dump | jq -c --arg mac "$BT_MAC" --arg us "$BT_MAC_US" '
+    [ .[]
+      | select(.type == "PipeWire:Interface:Device")
+      | (.info.props // {}) as $p
+      | select((($p["api.bluez5.address"] // "") | ascii_upcase) == $mac
+               or (($p["device.name"] // "") | ascii_upcase | contains($us)))
+    ] | first // empty')
+  if [ -z "$dev" ]; then
+    log "BT デバイス情報を取得できませんでした (コーデック選択をスキップ)"
+    return 0
+  fi
+  id=$(jq -r '.id' <<<"$dev")
+  current=$(jq -r '.info.params.Profile[0].name // ""' <<<"$dev")
+  log "イヤホンのプロファイル一覧: $(jq -r '[.info.params.EnumProfile[]?.name] | join(" ")' <<<"$dev")"
+
+  for codec in $LOW_LATENCY_CODECS; do
+    idx=$(jq -r --arg n "a2dp-sink-$codec" '
+      [ .info.params.EnumProfile[]? | select(.name == $n) | .index ] | first // empty' <<<"$dev")
+    [ -n "$idx" ] || continue
+    if [ "$current" = "a2dp-sink-$codec" ]; then
+      return 0
+    fi
+    log "低遅延コーデック $codec に切り替えます"
+    if wpctl set-profile "$id" "$idx"; then
+      run sleep 3   # プロファイル変更で出力ノードが作り直されるのを待つ
+    else
+      log "コーデックの切り替えに失敗しました (既定のまま続行)"
+    fi
+    return 0
+  done
+  log "このイヤホンは低遅延コーデック ($LOW_LATENCY_CODECS) に非対応です。既定のコーデックで続行します"
+}
+
+stop_loopback() {
+  if [ -n "$LOOP_PID" ]; then
+    kill "$LOOP_PID" 2>/dev/null
+    wait "$LOOP_PID" 2>/dev/null
+    LOOP_PID=""
+  fi
+}
+
+# 終了時: 転送を止め、必要ならイヤホンを切断する
+on_exit() {
+  trap '' TERM INT HUP
+  stop_loopback
+  if [ -n "${BT_MAC:-}" ]; then
+    if [ "${BTTX_DISCONNECT_ON_EXIT:-0}" = 1 ] \
+       || { [ "$CONNECTED_BY_US" = 1 ] && [ "${DISCONNECT_ON_UNPLUG:-1}" = 1 ]; }; then
+      timeout 10 bluetoothctl disconnect "$BT_MAC" >/dev/null 2>&1
+    fi
+  fi
+  set_status stopped
+  exit 0
+}
+
+main() {
+  local cmd
+  for cmd in pw-dump pw-loopback wpctl jq bluetoothctl; do
+    if ! command -v "$cmd" >/dev/null 2>&1; then
+      log "$cmd が見つかりません (install.sh を実行してください)"
+      set_status missing_tools
+      exit 1
+    fi
+  done
+
+  trap on_exit TERM INT HUP
+
+  local told_no_mac=0 told_waiting=0 src sink codec
+  while :; do
+    load_conf
+
+    if [ -z "$BT_MAC" ]; then
+      if [ "$told_no_mac" = 0 ]; then
+        log "イヤホンが未登録です。bttx-pair を実行してください"
+        told_no_mac=1
+      fi
+      set_status no_mac
+      run sleep 5
+      continue
+    fi
+    told_no_mac=0
+
+    if ! usb_ready; then
+      if [ "$CONNECTED_BY_US" = 1 ] && [ "$DISCONNECT_ON_UNPLUG" = 1 ]; then
+        log "USB が切り離されたのでイヤホンを切断します"
+        timeout 10 bluetoothctl disconnect "$BT_MAC" >/dev/null 2>&1
+      fi
+      CONNECTED_BY_US=0
+      if [ "$told_waiting" = 0 ]; then
+        log "USB ホストの接続を待っています"
+        told_waiting=1
+      fi
+      set_status wait_usb
+      run sleep 2
+      continue
+    fi
+    told_waiting=0
+
+    if ! bt_connected; then
+      log "イヤホン $BT_MAC に接続します"
+      set_status bt_connecting
+      if ! run timeout 20 bluetoothctl connect "$BT_MAC" >/dev/null 2>&1; then
+        set_status bt_failed
+        run sleep 5
+        continue
+      fi
+      CONNECTED_BY_US=1
+    fi
+
+    set_status wait_audio
+    if ! wait_for find_sink 15; then
+      log "イヤホンの出力が PipeWire に現れません (wpctl status で確認してください)"
+      set_status no_sink
+      run sleep 3
+      continue
+    fi
+    select_codec
+    if ! wait_for find_sink 15; then
+      log "コーデック切り替え後に出力が見つかりません"
+      set_status no_sink
+      run sleep 3
+      continue
+    fi
+    sink=$FOUND
+    if ! wait_for find_source 10; then
+      log "USB 入力が PipeWire に現れません (bttx-gadget status で確認してください)"
+      set_status no_source
+      run sleep 3
+      continue
+    fi
+    src=$FOUND
+
+    codec=$(sink_codec "$sink")
+    log "転送開始: $src → $sink (コーデック: $codec, 目標レイテンシ ${LATENCY_MS}ms)"
+    pw-loopback --name bttx \
+      --capture "$src" --playback "$sink" --latency "$LATENCY_MS" \
+      --capture-props '{ "node.dont-reconnect": true, "stream.dont-remix": true }' \
+      --playback-props '{ "node.dont-reconnect": true }' &
+    LOOP_PID=$!
+    set_status streaming "$codec"
+
+    while kill -0 "$LOOP_PID" 2>/dev/null && usb_ready && bt_connected; do
+      run sleep 2
+    done
+    stop_loopback
+    log "転送停止"
+    set_status wait_audio
+    run sleep 1
+  done
+}
+
+main "$@"

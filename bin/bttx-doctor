@@ -1,0 +1,200 @@
+#!/usr/bin/env bash
+# bttx-doctor — 環境チェック。何も変更しません。
+# うまく動かないときは、この出力をそのまま貼って相談してください。
+set -u
+
+# 一般ユーザーの PATH には /usr/sbin が無く、modinfo や rfkill が見つからないため足しておく
+PATH=$PATH:/usr/local/sbin:/usr/sbin:/sbin
+
+CONF=${BTTX_CONF:-/etc/bttx.conf}
+
+ok()   { printf '[ OK ] %s\n' "$*"; }
+ng()   { printf '[ NG ] %s\n' "$*"; }
+info() { printf '[info] %s\n' "$*"; }
+sec()  { printf '\n== %s ==\n' "$*"; }
+have() { command -v "$1" >/dev/null 2>&1; }
+
+sec "システム"
+if [ -r /etc/os-release ]; then
+  # shellcheck disable=SC1091
+  info "OS: $(. /etc/os-release && echo "${PRETTY_NAME:-不明}")"
+fi
+info "カーネル: $(uname -rm)"
+if [ -r /proc/device-tree/model ]; then
+  info "機種: $(tr -d '\0' < /proc/device-tree/model)"
+fi
+info "実行ユーザー: $(id -un) (uid $(id -u))"
+
+sec "USB デバイスモード"
+for f in /boot/firmware/config.txt /boot/config.txt; do
+  if [ -r "$f" ]; then
+    lines=$(grep -nE 'dwc2|otg_mode|dr_mode' "$f" 2>/dev/null || true)
+    if [ -n "$lines" ]; then
+      info "$f の USB 関連設定:"
+      printf '%s\n' "$lines" | sed 's/^/         /'
+    else
+      info "$f に dwc2 / otg_mode の記述はありません"
+    fi
+  fi
+done
+
+udc_found=0
+for d in /sys/class/udc/*; do
+  [ -e "$d" ] || continue
+  udc_found=1
+  state=$(cat "$d/state" 2>/dev/null || echo "?")
+  ok "UDC: $(basename "$d")  状態: $state"
+done
+if [ "$udc_found" = 0 ]; then
+  ng "UDC がありません → Slave スイッチを確認。だめなら sudo ./install.sh --enable-dwc2 して再起動"
+fi
+
+if [ -d /sys/kernel/config/usb_gadget ]; then
+  any=0
+  for g in /sys/kernel/config/usb_gadget/*; do
+    [ -d "$g" ] || continue
+    any=1
+    bound=$(cat "$g/UDC" 2>/dev/null || true)
+    funcs=$(ls "$g/functions" 2>/dev/null | tr '\n' ' ')
+    info "ガジェット '$(basename "$g")': 接続先='${bound:-なし}' 機能=${funcs:-なし}"
+    if [ "$(basename "$g")" != bttx ] && [ -n "$bound" ]; then
+      ng "↑ 他のガジェットが UDC を使用中です (ADB など)。オフにしないと bttx は使えません"
+    fi
+  done
+  [ "$any" = 1 ] || info "configfs ガジェット: なし"
+else
+  info "configfs の usb_gadget は未マウント/未ロードです (libcomposite)"
+fi
+
+legacy=$(lsmod 2>/dev/null | awk '$1 ~ /^g_/ {print $1}' | tr '\n' ' ')
+[ -z "$legacy" ] || ng "旧式ガジェットモジュールがロード済み: $legacy (UDC を占有します)"
+
+kver=$(uname -r)
+if modinfo usb_f_uac1 >/dev/null 2>&1; then
+  ok "カーネルモジュール usb_f_uac1 あり"
+elif grep -qs 'usb_f_uac1' "/lib/modules/$kver/modules.builtin"; then
+  ok "usb_f_uac1 はカーネル組み込み"
+elif [ -r /proc/config.gz ] && zcat /proc/config.gz 2>/dev/null | grep -q '^CONFIG_USB_CONFIGFS_F_UAC1=[ym]'; then
+  ok "CONFIG_USB_CONFIGFS_F_UAC1 有効"
+else
+  ng "usb_f_uac1 が見つかりません → このカーネルでは UAC1 ガジェットを作れない可能性"
+fi
+
+sec "オーディオ"
+for p in pipewire wireplumber; do
+  if have "$p"; then
+    ok "$p: $("$p" --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n1)"
+  else
+    ng "$p が未インストール"
+  fi
+done
+for p in pw-dump pw-loopback wpctl jq; do
+  have "$p" || ng "$p が見つかりません"
+done
+for p in pipewire wireplumber pulseaudio bluealsa bluealsad; do
+  users=$(pgrep -x "$p" -l -u "$(id -u)" 2>/dev/null | wc -l)
+  all=$(pgrep -x "$p" 2>/dev/null | wc -l)
+  [ "$all" = 0 ] || info "実行中: $p (全体 $all 個 / このユーザー $users 個)"
+done
+if pgrep -x pulseaudio >/dev/null 2>&1; then
+  ng "PulseAudio が動いています。PipeWire と Bluetooth を取り合うので停止が必要です"
+fi
+
+codec_dir=$(find /usr/lib -type d -path '*spa-0.2/bluez5' 2>/dev/null | head -n1)
+if [ -n "$codec_dir" ]; then
+  codecs=$(ls "$codec_dir" 2>/dev/null | sed -n 's/^libspa-codec-bluez5-\(.*\)\.so$/\1/p' | tr '\n' ' ')
+  info "PipeWire の BT コーデックプラグイン: ${codecs:-なし}"
+  case " $codecs " in
+    *" aptx "*) ok "aptX / aptX LL プラグインあり" ;;
+    *) ng "aptX プラグインなし (aptX LL は使えません)" ;;
+  esac
+  case " $codecs " in
+    *" faststream "*) ok "FastStream プラグインあり" ;;
+    *) info "FastStream プラグインなし" ;;
+  esac
+else
+  ng "PipeWire の Bluetooth プラグイン (libspa-0.2-bluetooth) が見つかりません"
+fi
+
+if [ -r /proc/asound/cards ]; then
+  info "ALSA カード:"
+  sed 's/^/         /' /proc/asound/cards
+fi
+
+if have wpctl && wpctl status >/dev/null 2>&1; then
+  ok "PipeWire に接続できます (このユーザーのセッション)"
+else
+  info "このユーザーでは PipeWire に接続できません (sudo で実行中、または未起動)"
+fi
+
+sec "Bluetooth"
+if have bluetoothctl; then
+  if [ "$(systemctl is-active bluetooth 2>/dev/null)" = active ]; then
+    ok "bluetooth サービス稼働中"
+  else
+    ng "bluetooth サービスが動いていません"
+  fi
+  show=$(timeout 5 bluetoothctl show 2>/dev/null || true)
+  if [ -n "$show" ]; then
+    printf '%s\n' "$show" | grep -E 'Controller|Powered' | sed 's/^[[:space:]]*/[info] /'
+  else
+    ng "Bluetooth コントローラが見つかりません"
+  fi
+else
+  ng "bluetoothctl が未インストール (bluez)"
+fi
+if have rfkill; then
+  rfkill list bluetooth 2>/dev/null | sed 's/^/[info] /'
+fi
+
+sec "ランチャー"
+if [ -d /usr/share/APPLaunch/applications ]; then
+  ok "ランチャー (APPLaunch) あり"
+  if [ -f /usr/share/APPLaunch/applications/bttx.desktop ]; then
+    ok "アプリ「BT Transmitter」登録済み"
+  else
+    info "アプリ「BT Transmitter」は未登録 (install.sh で登録されます)"
+  fi
+else
+  info "/usr/share/APPLaunch/applications がありません (ランチャーが別の場所?)"
+fi
+if [ "$(id -u)" != 0 ]; then
+  info "ランチャーのサービス: $(systemctl --user is-active APPLaunch.service 2>/dev/null || true)"
+  if [ -x /usr/local/sbin/bttx-gadget ] && have sudo; then
+    if sudo -n /usr/local/sbin/bttx-gadget status >/dev/null 2>&1; then
+      ok "sudo でパスワードなしに bttx-gadget を実行できます"
+    else
+      ng "sudo でパスワードなしに bttx-gadget を実行できません (アプリから USB オーディオ化できない)"
+    fi
+  fi
+fi
+
+sec "bttx"
+USER_CONF=${XDG_CONFIG_HOME:-$HOME/.config}/bttx/bttx.conf
+if [ -r "$CONF" ] || [ -r "$USER_CONF" ]; then
+  # ユーザー側の設定が優先されるので、後に書かれた方を採用する
+  mac=$(cat "$CONF" "$USER_CONF" 2>/dev/null | sed -n 's/^BT_MAC="\{0,1\}\([^"]*\)"\{0,1\}.*/\1/p' | grep -v '^$' | tail -n1)
+  if [ -n "$mac" ]; then
+    ok "登録済みイヤホン: $mac"
+    if have bluetoothctl; then
+      timeout 5 bluetoothctl info "$mac" 2>/dev/null | grep -E 'Name|Paired|Trusted|Connected' | sed 's/^[[:space:]]*/[info] /'
+    fi
+  else
+    info "イヤホン未登録 → アプリの p キー、または bttx-pair"
+  fi
+else
+  info "$CONF がありません (未インストール)"
+fi
+info "常駐サービス bttx-gadget: $(systemctl is-active bttx-gadget 2>/dev/null || true) (アプリ方式では inactive が正常)"
+if [ "$(id -u)" != 0 ]; then
+  info "常駐サービス bttx-forward: $(systemctl --user is-active bttx-forward 2>/dev/null || true) (同上)"
+  run_dir=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/bttx
+  if [ -r "$run_dir/status" ]; then
+    info "アプリの状態: $(tr '\n' ' ' < "$run_dir/status")"
+  fi
+  if [ -s "$run_dir/forward.log" ]; then
+    info "転送ログ (末尾 8 行):"
+    tail -n 8 "$run_dir/forward.log" | sed 's/^/         /'
+  fi
+fi
+echo

@@ -1,0 +1,212 @@
+#!/usr/bin/env bash
+# bttx-gadget — CardputerZero を USB オーディオデバイス (UAC1) として見せる
+#
+#   sudo bttx-gadget start    ガジェットを作成して USB デバイスコントローラに接続
+#   sudo bttx-gadget stop     ガジェットを削除
+#        bttx-gadget status   状態表示
+#
+# 本体左側面の USB スイッチを Slave 側にし、右側の USB-C をゲーム機や PC につなぐこと。
+set -euo pipefail
+
+CONF=/etc/bttx.conf   # sudo で root として呼ばれるため、場所は固定 (環境変数で差し替え不可)
+# shellcheck disable=SC1090
+[ -r "$CONF" ] && . "$CONF"
+
+: "${UAC_SRATE:=48000}"
+: "${UAC_SSIZE:=2}"
+: "${UAC_CHMASK:=3}"
+: "${UAC_MIC:=0}"
+: "${UAC_HOST_VOLUME:=}"
+: "${USB_MAX_SPEED:=}"
+: "${USB_VENDOR_ID:=0x1d6b}"
+: "${USB_PRODUCT_ID:=0x0101}"
+: "${USB_MANUFACTURER:=M5Stack}"
+: "${USB_PRODUCT:=CardputerZero BT Audio}"
+: "${UAC_CARD_ID:=UAC1Gadget}"
+
+CFS=/sys/kernel/config/usb_gadget
+G=$CFS/bttx
+FUNC=$G/functions/uac1.usb0
+
+msg()  { echo "bttx-gadget: $*"; }
+warn() { echo "bttx-gadget: 警告: $*" >&2; }
+# 終了コード: 1=その他 / 3=UDC なし / 4=UDC が使用中 / 5=UAC1 非対応
+die()  { echo "bttx-gadget: エラー: $*" >&2; exit "${DIE_CODE:-1}"; }
+
+need_root() {
+  [ "$(id -u)" = 0 ] || die "root 権限が必要です (sudo を付けて実行してください)"
+}
+
+find_udc() {
+  local d
+  for d in /sys/class/udc/*; do
+    if [ -e "$d" ]; then
+      basename "$d"
+      return 0
+    fi
+  done
+  return 0
+}
+
+# 属性ファイルがあれば書き込む。古いカーネルに無い属性は警告だけで続行。
+put() {
+  local path=$1 value=$2
+  if [ ! -e "$path" ]; then
+    warn "$(basename "$path") はこのカーネルにありません (スキップ)"
+    return 0
+  fi
+  if ! echo "$value" > "$path" 2>/dev/null; then
+    warn "$(basename "$path") に '$value' を設定できませんでした"
+  fi
+  return 0
+}
+
+stop() {
+  need_root
+  if [ ! -d "$G" ]; then
+    return 0
+  fi
+  echo "" > "$G/UDC" 2>/dev/null || true
+  rm -f "$G/configs/c.1/uac1.usb0" 2>/dev/null || true
+  rmdir "$G/configs/c.1/strings/0x409" 2>/dev/null || true
+  rmdir "$G/configs/c.1" 2>/dev/null || true
+  rmdir "$FUNC" 2>/dev/null || true
+  rmdir "$G/strings/0x409" 2>/dev/null || true
+  rmdir "$G" 2>/dev/null || true
+  if [ -d "$G" ]; then
+    warn "$G を完全には削除できませんでした"
+  fi
+  return 0
+}
+
+start() {
+  need_root
+
+  modprobe libcomposite 2>/dev/null || true
+  if ! mountpoint -q /sys/kernel/config; then
+    mount -t configfs none /sys/kernel/config 2>/dev/null || true
+  fi
+  [ -d "$CFS" ] || die "$CFS がありません (カーネルが USB ガジェットに対応していない可能性)"
+
+  local udc
+  udc=$(find_udc)
+  if [ -z "$udc" ]; then
+    DIE_CODE=3 die "USB デバイスコントローラ (UDC) が見つかりません。
+  - 本体左側面の USB スイッチが Slave 側になっているか確認
+  - それでも無ければ dwc2 が有効になっていません: sudo ./install.sh --enable-dwc2 のあと再起動"
+  fi
+
+  # 他のガジェット (ADB など) が UDC を使っていると同時には使えない
+  local other bound
+  for other in "$CFS"/*; do
+    [ -d "$other" ] || continue
+    [ "$other" = "$G" ] && continue
+    bound=$(cat "$other/UDC" 2>/dev/null || true)
+    if [ -n "$bound" ]; then
+      DIE_CODE=4 die "別の USB ガジェット '$(basename "$other")' が $bound を使用中です。
+  本体の Settings → Developer → ADB をオフにしてから再実行してください。"
+    fi
+  done
+
+  if [ -d "$G" ]; then
+    stop
+  fi
+
+  mkdir "$G"
+  put "$G/idVendor" "$USB_VENDOR_ID"
+  put "$G/idProduct" "$USB_PRODUCT_ID"
+  put "$G/bcdDevice" 0x0100
+  put "$G/bcdUSB" 0x0200
+  if [ -n "$USB_MAX_SPEED" ]; then
+    put "$G/max_speed" "$USB_MAX_SPEED"
+  fi
+
+  mkdir "$G/strings/0x409"
+  put "$G/strings/0x409/manufacturer" "$USB_MANUFACTURER"
+  put "$G/strings/0x409/product" "$USB_PRODUCT"
+  put "$G/strings/0x409/serialnumber" "bttx0001"
+
+  if ! mkdir "$FUNC" 2>/dev/null; then
+    stop
+    DIE_CODE=5 die "UAC1 ファンクションを作成できません。
+  カーネルに usb_f_uac1 (CONFIG_USB_CONFIGFS_F_UAC1) が必要です。bttx-doctor で確認してください。"
+  fi
+
+  # 注意: function_name などの「文字列」属性には書き込まないこと。
+  # カーネル (f_uac1.c の UAC1_ATTRIBUTE_STRING) は書き込みを必ず 1 バイト短く返し、残りを書き直すと
+  # 0 バイトを返す。bash の echo や printf は 0 が返る限り再試行し続けるため、無限ループになる。
+  # (その結果 Windows では名前が "AC Interface" と表示されるが、動作には影響しない)
+
+  # c_* = ホスト → 本機 (本機から見てキャプチャ)
+  put "$FUNC/c_chmask" "$UAC_CHMASK"
+  put "$FUNC/c_srate" "$UAC_SRATE"
+  put "$FUNC/c_ssize" "$UAC_SSIZE"
+
+  # p_* = 本機 → ホスト (マイク方向)。0 で無効。
+  if [ "$UAC_MIC" = 1 ]; then
+    put "$FUNC/p_chmask" 3
+    put "$FUNC/p_srate" "$UAC_SRATE"
+    put "$FUNC/p_ssize" "$UAC_SSIZE"
+  else
+    put "$FUNC/p_chmask" 0
+  fi
+
+  if [ -n "$UAC_HOST_VOLUME" ]; then
+    put "$FUNC/c_volume_present" "$UAC_HOST_VOLUME"
+    put "$FUNC/c_mute_present" "$UAC_HOST_VOLUME"
+  fi
+
+  mkdir "$G/configs/c.1"
+  mkdir "$G/configs/c.1/strings/0x409"
+  put "$G/configs/c.1/strings/0x409/configuration" "USB Audio"
+  put "$G/configs/c.1/MaxPower" 500
+  ln -s "$FUNC" "$G/configs/c.1/uac1.usb0"
+
+  if ! echo "$udc" > "$G/UDC" 2>/dev/null; then
+    stop
+    DIE_CODE=4 die "UDC '$udc' に接続できません (使用中の可能性)。
+  g_ether / g_serial などの旧式ガジェットや ADB が有効になっていないか確認してください。"
+  fi
+
+  msg "USB オーディオガジェットを $udc に接続しました (${UAC_SRATE}Hz / $((UAC_SSIZE * 8))bit)"
+}
+
+status() {
+  local udc state
+  udc=$(find_udc)
+  if [ -z "$udc" ]; then
+    msg "UDC: なし (Slave スイッチ / dwc2 を確認)"
+  else
+    state=$(cat "/sys/class/udc/$udc/state" 2>/dev/null || echo "?")
+    msg "UDC: $udc  状態: $state  (configured = ホストに認識されている)"
+  fi
+  if [ -d "$G" ]; then
+    msg "ガジェット: 作成済み (接続先: $(cat "$G/UDC" 2>/dev/null || true))"
+  else
+    msg "ガジェット: 未作成"
+  fi
+  if [ -e "/proc/asound/$UAC_CARD_ID" ]; then
+    msg "ALSA カード: $UAC_CARD_ID ($(readlink "/proc/asound/$UAC_CARD_ID"))"
+  else
+    msg "ALSA カード: $UAC_CARD_ID は見つかりません"
+  fi
+}
+
+# 保険: 設定の書き込みなどで固まっても、20 秒で自分を強制終了する。
+# (root で動くため、呼び出し側のアプリからは止められない)
+case "${1:-}" in
+  start|stop|restart)
+    # 出力先を切り離しておかないと、呼び出し側の $(...) が sleep の終了まで待たされる
+    ( sleep 20; kill -9 "$$" 2>/dev/null ) > /dev/null 2>&1 < /dev/null &
+    WATCHDOG=$!
+    trap 'kill "$WATCHDOG" 2>/dev/null || true' EXIT
+    ;;
+esac
+
+case "${1:-}" in
+  start)   start ;;
+  stop)    stop ;;
+  restart) stop; start ;;
+  status)  status ;;
+  *)       echo "使い方: bttx-gadget {start|stop|restart|status}" >&2; exit 2 ;;
+esac

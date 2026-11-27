@@ -1,0 +1,15 @@
+[Unit]
+Description=bttx: turn Wi-Fi back on if the app left it off
+# アプリが Wi-Fi を切ったまま電源が落ちた場合の保険。起動 (ユーザーセッション開始) 時に、
+# 目印ファイル (~/.config/bttx/wifi-off-by-app) があれば Wi-Fi をオンに戻す。
+# NetworkManager の準備ができていないと失敗するので、成功するまで 5 秒おきにやり直す。
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/bttx-app --restore-wifi
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

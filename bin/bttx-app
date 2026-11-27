@@ -1,0 +1,379 @@
+#!/usr/bin/env bash
+# bttx-app — CardputerZero のランチャー (APPLaunch) から起動するアプリ画面
+#
+# ランチャー内蔵ターミナル (45 桁 x 10 行) で動く。
+#   起動: USB オーディオ化 → 転送プロセス開始 → 状態表示
+#   終了: 転送停止 → イヤホン切断 → USB オーディオ化を解除 → Wi-Fi を元に戻す
+#         (後始末プロセスが行うので、強制終了されても片付く)
+# キー: p = ペアリング / r = 再接続 / w = Wi-Fi 切替 / m = 送信の詰まりを計測 / q, ESC = 終了
+#
+# Wi-Fi について:
+#   本体の無線チップは Wi-Fi と Bluetooth で 2.4GHz を共用しており、Wi-Fi がつながっているだけで
+#   Bluetooth の送信が詰まって遅延が大きくなる。w キーで Wi-Fi を切ると改善する。
+#   アプリが切った Wi-Fi は、終了時と次回の起動時 (bttx-wifi-restore) に必ず戻す。
+#
+# 常駐モード (bttx-forward サービスが動いている) のときは、転送の起動・停止は行わない。
+set -u
+
+# 文字数の数え方とコマンドの出力言語を固定する
+export LC_ALL=C.UTF-8
+export XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
+export DBUS_SESSION_BUS_ADDRESS=${DBUS_SESSION_BUS_ADDRESS:-unix:path=$XDG_RUNTIME_DIR/bus}
+
+GADGET=${BTTX_GADGET:-/usr/local/sbin/bttx-gadget}
+FORWARD=${BTTX_FORWARD:-/usr/local/bin/bttx-forward}
+PAIR=${BTTX_PAIR:-/usr/local/bin/bttx-pair}
+MEASURE=${BTTX_MEASURE:-/usr/local/bin/bttx-measure}
+CONF=${BTTX_CONF:-/etc/bttx.conf}
+USER_DIR=${XDG_CONFIG_HOME:-$HOME/.config}/bttx
+USER_CONF=$USER_DIR/bttx.conf
+# アプリが Wi-Fi を切ったことの目印。再起動をまたいで残す (次回起動時に戻すため)。
+WIFI_MARK=$USER_DIR/wifi-off-by-app
+RUN_DIR=$XDG_RUNTIME_DIR/bttx
+SELF=$(readlink -f "$0")
+
+MANAGED=1   # 1 = このアプリが USB 化と転送を起動・停止する / 0 = 常駐サービスの表示のみ
+ERR=""      # 画面に出すエラー文 (最大 2 行)
+NOTE=""     # 画面に出すお知らせ (1 行。計測結果など)
+
+load_conf() {
+  BT_MAC=""
+  WIFI_OFF_ON_START=0
+  # shellcheck disable=SC1090
+  [ -r "$CONF" ] && . "$CONF"
+  # shellcheck disable=SC1090
+  [ -r "$USER_CONF" ] && . "$USER_CONF"
+  BT_MAC=${BT_MAC^^}
+}
+
+# ---------------------------------------------------------------
+# Wi-Fi
+# ---------------------------------------------------------------
+# on / off / none (無線が見つからない)
+wifi_state() {
+  local d found=0
+  for d in "${BTTX_RFKILL_DIR:-/sys/class/rfkill}"/rfkill*; do
+    [ -r "$d/type" ] || continue
+    [ "$(cat "$d/type" 2>/dev/null)" = wlan ] || continue
+    found=1
+    if [ "$(cat "$d/soft" 2>/dev/null)" = 1 ]; then
+      echo off
+      return 0
+    fi
+  done
+  if [ "$found" = 1 ]; then echo on; else echo none; fi
+}
+
+wifi_off() {
+  mkdir -p "$USER_DIR" 2>/dev/null
+  # 先に目印を置く。途中で電源が切れても、次回起動時に Wi-Fi を戻せるようにするため。
+  : > "$WIFI_MARK"
+  if ! timeout 10 nmcli radio wifi off >/dev/null 2>&1; then
+    rm -f "$WIFI_MARK"
+    return 1
+  fi
+}
+
+wifi_on() {
+  # 目印は成功したときだけ消す (失敗したら、次の機会にもう一度戻しにいく)
+  if timeout 10 nmcli radio wifi on >/dev/null 2>&1; then
+    rm -f "$WIFI_MARK"
+    return 0
+  fi
+  return 1
+}
+
+# アプリが切ったままになっている Wi-Fi があれば戻す。戻せなかったら 1 を返す。
+wifi_restore() {
+  if [ -e "$WIFI_MARK" ]; then
+    wifi_on || return 1
+  fi
+  return 0
+}
+
+toggle_wifi() {
+  case "$(wifi_state)" in
+    on)
+      if wifi_off; then NOTE="Wi-Fi を切りました (終了時に戻します)"; else NOTE="Wi-Fi を切れませんでした"; fi ;;
+    off)
+      if wifi_on; then NOTE="Wi-Fi を入れました"; else NOTE="Wi-Fi を入れられませんでした"; fi ;;
+    *)
+      NOTE="Wi-Fi が見つかりません" ;;
+  esac
+}
+
+# ---------------------------------------------------------------
+# 転送プロセスの管理
+# ---------------------------------------------------------------
+forward_pid() {
+  local pid
+  pid=$(cat "$RUN_DIR/forward.pid" 2>/dev/null) || pid=""
+  case "$pid" in
+    ''|*[!0-9]*) return 1 ;;
+  esac
+  # PID の使い回しに備えて、本当に転送プロセスか確かめる
+  grep -qa 'bttx-forward' "/proc/$pid/cmdline" 2>/dev/null || return 1
+  echo "$pid"
+}
+
+# $1 = 1 なら自分の子プロセスとして wait する (アプリ本体から呼ぶとき)
+stop_forward() {
+  local pid i
+  if pid=$(forward_pid); then
+    kill "$pid" 2>/dev/null
+    if [ "${1:-0}" = 1 ]; then
+      wait "$pid" 2>/dev/null
+    else
+      i=0
+      while kill -0 "$pid" 2>/dev/null && [ "$i" -lt 10 ]; do
+        sleep 1
+        i=$((i + 1))
+      done
+      kill -9 "$pid" 2>/dev/null
+    fi
+  fi
+  rm -f "$RUN_DIR/forward.pid"
+}
+
+start_forward() {
+  : > "$RUN_DIR/forward.log"
+  BTTX_DISCONNECT_ON_EXIT=1 "$FORWARD" >> "$RUN_DIR/forward.log" 2>&1 < /dev/null &
+  echo "$!" > "$RUN_DIR/forward.pid"
+}
+
+start_all() {
+  local out rc
+  ERR=""
+  if ! pw-dump >/dev/null 2>&1; then
+    systemctl --user start pipewire.service wireplumber.service >/dev/null 2>&1
+  fi
+  out=$(sudo -n "$GADGET" restart 2>&1)
+  rc=$?
+  if [ "$rc" -ne 0 ]; then
+    # 画面が狭いので、原因ごとに短い案内に置き換える (詳細は bttx-doctor)
+    case "$rc" in
+      3) ERR=$'USB デバイスモードが無効です\n左側面のスイッチを Slave 側に' ;;
+      4) ERR=$'USB が他の機能で使用中です\nSettings で ADB をオフに' ;;
+      5) ERR=$'カーネルが USB オーディオ化に\n対応していません (bttx-doctor)' ;;
+      *)
+        case "$out" in
+          *"password is required"*) ERR=$'sudo の許可がありません\ninstall.sh を実行し直してください' ;;
+          *) ERR=$'USB オーディオ化に失敗しました\nbttx-doctor で確認してください' ;;
+        esac ;;
+    esac
+    return 1
+  fi
+  start_forward
+}
+
+restart_all() {
+  if [ "$MANAGED" = 1 ]; then
+    stop_forward 1
+    start_all
+  else
+    systemctl --user restart bttx-forward.service >/dev/null 2>&1
+  fi
+}
+
+# ---------------------------------------------------------------
+# 後始末プロセス (アプリが強制終了されても確実に片付ける)
+#   ランチャーは ESC/Home 長押しでアプリを SIGKILL することがあるため、
+#   別セッションで待機し、アプリ本体が消えたら片付けを行う。
+# ---------------------------------------------------------------
+reaper() {
+  local app_pid=$1
+  trap '' HUP INT TERM
+  while kill -0 "$app_pid" 2>/dev/null; do
+    sleep 1
+  done
+  # 新しいアプリがすでに起動していたら、そちらに任せる
+  if [ "$(cat "$RUN_DIR/app.pid" 2>/dev/null)" != "$app_pid" ]; then
+    return 0
+  fi
+  # Wi-Fi を最優先で戻す (これが唯一の遠隔経路なので、他の片付けより先に行う)
+  if ! wifi_restore; then
+    sleep 3
+    wifi_restore
+  fi
+  stop_forward 0
+  pkill -u "$(id -u)" -f 'pw-loopback --name bttx' 2>/dev/null
+  load_conf
+  if [ -n "$BT_MAC" ]; then
+    timeout 10 bluetoothctl disconnect "$BT_MAC" >/dev/null 2>&1
+  fi
+  sudo -n "$GADGET" stop >/dev/null 2>&1
+  rm -f "$RUN_DIR/status" "$RUN_DIR/app.pid"
+}
+
+# ---------------------------------------------------------------
+# 画面
+# ---------------------------------------------------------------
+state_text() {
+  case "$1" in
+    streaming)     echo "転送中" ;;
+    wait_usb)      echo "USB の接続待ち (右 USB-C)" ;;
+    no_mac)        echo "イヤホン未登録 (p で登録)" ;;
+    bt_connecting) echo "イヤホンに接続中..." ;;
+    bt_failed)     echo "イヤホンに接続できません" ;;
+    wait_audio)    echo "音声の準備中..." ;;
+    no_sink)       echo "BT 出力が見つかりません" ;;
+    no_source)     echo "USB 入力が見つかりません" ;;
+    missing_tools) echo "必要なコマンドがありません" ;;
+    stopped)       echo "停止" ;;
+    "")            echo "起動中..." ;;
+    *)             echo "$1" ;;
+  esac
+}
+
+render() {
+  local usb="未接続" f state="" codec="" info name bt wifi
+  for f in /sys/class/udc/*/state; do
+    if [ -r "$f" ] && [ "$(cat "$f" 2>/dev/null)" = configured ]; then
+      usb="接続中"
+    fi
+  done
+
+  if [ -r "$RUN_DIR/status" ]; then
+    state=$(sed -n 's/^STATE=//p' "$RUN_DIR/status" 2>/dev/null | head -n1)
+    codec=$(sed -n 's/^CODEC=//p' "$RUN_DIR/status" 2>/dev/null | head -n1)
+  fi
+
+  load_conf
+  if [ -z "$BT_MAC" ]; then
+    bt="未登録"
+  else
+    info=$(timeout 3 bluetoothctl info "$BT_MAC" 2>/dev/null) || info=""
+    name=$(sed -n 's/^[[:space:]]*Name: //p' <<<"$info" | head -n1)
+    [ -n "$name" ] || name=$BT_MAC
+    if grep -q 'Connected: yes' <<<"$info"; then
+      bt="${name:0:20} (接続中)"
+    else
+      bt="${name:0:20} (未接続)"
+    fi
+  fi
+
+  case "$(wifi_state)" in
+    on)  wifi="オン (遅延が増える)" ;;
+    off) wifi="オフ (低遅延)" ;;
+    *)   wifi="なし" ;;
+  esac
+
+  echo "== BT トランスミッター =="
+  echo "USB     : $usb"
+  echo "イヤホン: $bt"
+  echo "コーデック: ${codec:--}"
+  echo "Wi-Fi   : $wifi"
+  if [ -n "$ERR" ]; then
+    echo "状態    : エラー"
+    echo "$ERR"
+  else
+    if [ "$MANAGED" = 1 ]; then
+      echo "状態    : $(state_text "$state")"
+    else
+      echo "状態    : $(state_text "$state") [常駐]"
+    fi
+    echo "$NOTE"
+  fi
+  echo
+  printf '%s' "p:ペア r:再接続 w:Wi-Fi m:計測 q:終了"
+}
+
+do_pair() {
+  printf '\033[H\033[2J'
+  "$PAIR"
+  echo
+  printf '%s' "何かキーを押すと戻ります"
+  IFS= read -rsn1 _ || true
+  printf '\033[H\033[2J%s\n' "再接続しています..."
+  restart_all
+}
+
+do_measure() {
+  # 転送していないときに測ると、送信が無いので必ず「良好」になってしまう
+  if [ "$(sed -n 's/^STATE=//p' "$RUN_DIR/status" 2>/dev/null | head -n1)" != streaming ]; then
+    NOTE="計測は「転送中」のときに行ってください"
+    return 0
+  fi
+  printf '\033[H\033[2J%s\n%s\n' "送信の詰まりを計測しています (10 秒)..." "音は流したままにしてください"
+  NOTE=$("$MEASURE" 10 2>&1 | tail -n1)
+  [ -n "$NOTE" ] || NOTE="計測できませんでした"
+}
+
+ui_loop() {
+  local key rest rc frame prev=""
+  while :; do
+    frame=$(render)
+    if [ "$frame" != "$prev" ]; then
+      printf '\033[H\033[2J%s' "$frame"
+      prev=$frame
+    fi
+
+    key=""
+    IFS= read -rsn1 -t 2 key
+    rc=$?
+    # 時間切れ (rc > 128) 以外の失敗は入力が閉じられた = 終了
+    if [ "$rc" -ne 0 ] && [ "$rc" -le 128 ]; then
+      break
+    fi
+
+    case "$key" in
+      q|Q)
+        break ;;
+      $'\e')
+        # 矢印キーなどは ESC に続けて文字が来る。単独の ESC だけ終了扱いにする。
+        rest=""
+        IFS= read -rsn2 -t 0.05 rest || true
+        if [ -z "$rest" ]; then
+          break
+        fi ;;
+      p|P)
+        NOTE=""
+        do_pair
+        prev="" ;;
+      r|R)
+        NOTE=""
+        printf '\033[H\033[2J%s\n' "再接続しています..."
+        restart_all
+        prev="" ;;
+      w|W)
+        toggle_wifi ;;
+      m|M)
+        do_measure
+        prev="" ;;
+    esac
+  done
+}
+
+main() {
+  mkdir -p "$RUN_DIR"
+  load_conf
+
+  if systemctl --user is-active --quiet bttx-forward.service 2>/dev/null; then
+    MANAGED=0
+  fi
+
+  # 前回アプリが切ったままの Wi-Fi があれば、まず戻す
+  wifi_restore
+
+  if [ "$MANAGED" = 1 ]; then
+    stop_forward 0            # 前回の残りがあれば止める
+    echo "$$" > "$RUN_DIR/app.pid"
+    rm -f "$RUN_DIR/status"
+    setsid "$SELF" --reaper "$$" < /dev/null >> "$RUN_DIR/reaper.log" 2>&1 &
+    printf '\033[H\033[2J%s\n' "起動しています..."
+    start_all
+    if [ "$WIFI_OFF_ON_START" = 1 ] && [ "$(wifi_state)" = on ]; then
+      if wifi_off; then NOTE="Wi-Fi を切りました (終了時に戻します)"; fi
+    fi
+  fi
+
+  ui_loop
+  printf '\033[H\033[2J%s\n' "終了します..."
+  # MANAGED=1 のときの片付け (Wi-Fi 復帰・転送停止・イヤホン切断・USB 解除) は後始末プロセスが行う
+}
+
+case "${1:-}" in
+  --reaper)       reaper "${2:?}" ;;
+  --restore-wifi) wifi_restore ;;
+  *)              main ;;
+esac

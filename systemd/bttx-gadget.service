@@ -1,0 +1,13 @@
+[Unit]
+Description=bttx: USB audio (UAC1) gadget
+After=systemd-modules-load.service
+ConditionPathExists=/usr/local/sbin/bttx-gadget
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/bttx-gadget start
+ExecStop=/usr/local/sbin/bttx-gadget stop
+
+[Install]
+WantedBy=multi-user.target
