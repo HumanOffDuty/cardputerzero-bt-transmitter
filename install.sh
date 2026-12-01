@@ -43,7 +43,7 @@ id "$TARGET_USER" >/dev/null 2>&1 || die "ユーザー '$TARGET_USER' が存在�
 TARGET_UID=$(id -u "$TARGET_USER")
 
 for f in bin/bttx-gadget bin/bttx-forward bin/bttx-pair bin/bttx-doctor bin/bttx-app \
-         bin/bttx-measure \
+         bin/bttx-measure bin/bttx-spectrum \
          systemd/bttx-gadget.service systemd/bttx-forward.service \
          systemd/bttx-wifi-restore.service \
          wireplumber/90-bttx.conf wireplumber/51-bttx.lua \
@@ -65,7 +65,7 @@ if [ "$DO_APT" = 1 ]; then
   msg "パッケージをインストールします"
   apt-get update
   apt-get install -y bluez pipewire pipewire-bin wireplumber libspa-0.2-bluetooth \
-                     dbus-user-session jq sudo
+                     dbus-user-session jq sudo python3
 fi
 
 if pgrep -x pulseaudio >/dev/null 2>&1; then
@@ -88,7 +88,7 @@ put_file() {
 put_file 755 "$HERE/bin/bttx-gadget"  /usr/local/sbin/bttx-gadget
 
 # 一般ユーザーで動くスクリプト
-for name in bttx-forward bttx-pair bttx-doctor bttx-app bttx-measure; do
+for name in bttx-forward bttx-pair bttx-doctor bttx-app bttx-measure bttx-spectrum; do
   rm -f "/usr/local/bin/$name"
   if [ "$DEV" = 1 ]; then
     chmod 755 "$HERE/bin/$name"

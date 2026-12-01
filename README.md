@@ -40,7 +40,7 @@ Wi-Fi   : オン (遅延が増える)
 状態    : 転送中
 送信 193kbit/s 待ち26回 調整6回 → 詰まり
 
-p:ペア r:再接続 w:Wi-Fi m:計測 q:終了
+p:ペア r:再接続 w:Wi-Fi m:計測 d:表示 q:終了
 ```
 
 | キー | 動作 |
@@ -49,7 +49,39 @@ p:ペア r:再接続 w:Wi-Fi m:計測 q:終了
 | `r` | USB オーディオ化と転送をやり直す |
 | `w` | Wi-Fi を切る / 入れる。切ると遅延が小さくなる (終了時に自動で戻る) |
 | `m` | Bluetooth 送信の詰まりを 10 秒間計測して表示する (下の「計測の読み方」) |
+| `d` / スペース | 表示をスペクトラムアナライザーに切り替える (下の「スペクトラムアナライザー」) |
 | `q` / `ESC` | 終了してランチャーに戻る |
+
+## スペクトラムアナライザー
+
+状態画面で `d` (またはスペース) を押すと、転送中の音を昔のカーオーディオ風に表示します。
+表示中は、`q` / `ESC` 以外のどのキーを押しても次の表示に切り替わります。
+
+| 順番 | 表示 | 内容 |
+|---|---|---|
+| 1 | `SPECTRUM` | 50Hz〜16kHz を 14 本のバー (8 段) で表示。ピークをしばらく保持する |
+| 2 | `MIRROR` | 同じバーを中央から上下対称に表示 |
+| 3 | `LEVEL` | 左右チャンネルの音量メーター (-48〜0dB) |
+| 4 | (状態画面に戻る) | |
+
+```
+ ▁▁ ▁▁
+ ▄▄ ▄▄
+ ▄▄ ▄▄          ▁▁
+ ▄▄ ▄▄          ▄▄
+ ▄▄ ▄▄          ▄▄
+ ▄▄ ▄▄ ▁▁       ▄▄
+ ▄▄ ▄▄          ▄▄       ▄▄
+ ▄▄ ▄▄    ▁▁    ▄▄       ▄▄
+ 50    120   290   720   1.7k  4.2k  10k
+SPECTRUM                  他キー:切替 q:終了
+```
+
+- バーの高さは音量に合わせて自動で調整します (小さい音でも大きい音でもバーが動くようにするため)。
+  `LEVEL` だけは固定の目盛りです。
+- 転送中の USB 入力を `pw-record` でもう 1 本取り出して表示に使います。イヤホンへ送る音には手を加えません。
+- 表示の更新は毎秒 15 回です。環境変数 `BTTX_SPECTRUM_FPS` (5〜30) で変えられます。
+- 転送していないときはバーは動かず、表示名の横に理由が出ます (`(USB 未接続)` `(イヤホン未接続)` など)。
 
 ## 遅延と Wi-Fi
 
@@ -137,7 +169,7 @@ sudo reboot
 
 インストーラが行うこと:
 
-- パッケージの導入: `bluez` `pipewire` `pipewire-bin` `wireplumber` `libspa-0.2-bluetooth` `dbus-user-session` `jq` `sudo`
+- パッケージの導入: `bluez` `pipewire` `pipewire-bin` `wireplumber` `libspa-0.2-bluetooth` `dbus-user-session` `jq` `sudo` `python3`
 - ランチャーへの登録: `/usr/share/APPLaunch/applications/bttx.desktop`
 - Bluetooth 音声設定の変更 (下の「制限と注意」参照)
 - `sudo` を実行したユーザーを `bluetooth` `audio` グループに追加
@@ -267,6 +299,7 @@ sudo reboot
 | `bin/bttx-pair` | イヤホンのペアリングと登録 |
 | `bin/bttx-doctor` | 環境チェック |
 | `bin/bttx-measure` | Bluetooth 送信の詰まりを数える (アプリの `m` キー) |
+| `bin/bttx-spectrum` | スペクトラムアナライザー表示 (アプリの `d` キー。Python 標準ライブラリのみ) |
 | `tools/bt-analyze.py` | `btmon` の記録から送信速度と滞留時間を集計する (調査用) |
 | `systemd/` | 常駐モード用ユニットと、Wi-Fi を戻す保険 (`bttx-wifi-restore`) |
 | `wireplumber/` | Bluetooth 設定 (WirePlumber 0.5 用 `.conf` / 0.4 用 `.lua`) |
@@ -277,7 +310,7 @@ sudo reboot
 sudo bash install.sh --no-apt --dev
 ```
 
-一般ユーザーで動くスクリプト (`bttx-app` `bttx-forward` `bttx-pair` `bttx-measure` `bttx-doctor`) を、
+一般ユーザーで動くスクリプト (`bttx-app` `bttx-forward` `bttx-pair` `bttx-measure` `bttx-spectrum` `bttx-doctor`) を、
 コピーではなくこのフォルダへのリンクとして登録します。フォルダ内のファイルを書き換えるだけで反映されるので、
 調整のたびに再インストールする必要がなくなります。root で動く `bttx-gadget` だけは常にコピーです
 (パスワードなしで root 実行できるファイルを、一般ユーザーが書き換えられないようにするため)。

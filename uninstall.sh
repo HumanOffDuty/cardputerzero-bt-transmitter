@@ -51,6 +51,7 @@ rm -f /etc/systemd/system/bttx-gadget.service \
       /etc/systemd/user/bttx-forward.service \
       /etc/systemd/user/bttx-wifi-restore.service \
       /usr/local/bin/bttx-measure \
+      /usr/local/bin/bttx-spectrum \
       /usr/local/sbin/bttx-gadget \
       /usr/local/sbin/bttx-pair \
       /usr/local/bin/bttx-pair \

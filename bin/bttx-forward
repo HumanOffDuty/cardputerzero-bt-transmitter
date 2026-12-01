@@ -19,10 +19,10 @@ FOUND=""
 
 log() { printf 'bttx: %s\n' "$*"; }
 
-# 状態ファイルを書き出す: set_status 状態 [コーデック]
+# 状態ファイルを書き出す: set_status 状態 [コーデック] [USB 入力のノード名 (スペアナ表示が使う)]
 set_status() {
   mkdir -p "$RUN_DIR" 2>/dev/null || return 0
-  printf 'STATE=%s\nCODEC=%s\n' "$1" "${2:-}" > "$RUN_DIR/status.tmp" 2>/dev/null \
+  printf 'STATE=%s\nCODEC=%s\nSOURCE=%s\n' "$1" "${2:-}" "${3:-}" > "$RUN_DIR/status.tmp" 2>/dev/null \
     && mv -f "$RUN_DIR/status.tmp" "$RUN_DIR/status" 2>/dev/null
   return 0
 }
@@ -271,7 +271,7 @@ main() {
       --capture-props '{ "node.dont-reconnect": true, "stream.dont-remix": true }' \
       --playback-props '{ "node.dont-reconnect": true }' &
     LOOP_PID=$!
-    set_status streaming "$codec"
+    set_status streaming "$codec" "$src"
 
     while kill -0 "$LOOP_PID" 2>/dev/null && usb_ready && bt_connected; do
       run sleep 2

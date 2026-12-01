@@ -5,7 +5,8 @@
 #   起動: USB オーディオ化 → 転送プロセス開始 → 状態表示
 #   終了: 転送停止 → イヤホン切断 → USB オーディオ化を解除 → Wi-Fi を元に戻す
 #         (後始末プロセスが行うので、強制終了されても片付く)
-# キー: p = ペアリング / r = 再接続 / w = Wi-Fi 切替 / m = 送信の詰まりを計測 / q, ESC = 終了
+# キー: p = ペアリング / r = 再接続 / w = Wi-Fi 切替 / m = 送信の詰まりを計測 /
+#       d, スペース = 表示切替 (スペクトラムアナライザー) / q, ESC = 終了
 #
 # Wi-Fi について:
 #   本体の無線チップは Wi-Fi と Bluetooth で 2.4GHz を共用しており、Wi-Fi がつながっているだけで
@@ -31,6 +32,8 @@ USER_CONF=$USER_DIR/bttx.conf
 WIFI_MARK=$USER_DIR/wifi-off-by-app
 RUN_DIR=$XDG_RUNTIME_DIR/bttx
 SELF=$(readlink -f "$0")
+# スペアナ表示は、このスクリプトと同じ場所にあるものを使う
+SPECTRUM=${BTTX_SPECTRUM:-$(dirname "$SELF")/bttx-spectrum}
 
 MANAGED=1   # 1 = このアプリが USB 化と転送を起動・停止する / 0 = 常駐サービスの表示のみ
 ERR=""      # 画面に出すエラー文 (最大 2 行)
@@ -197,6 +200,7 @@ reaper() {
   fi
   stop_forward 0
   pkill -u "$(id -u)" -f 'pw-loopback --name bttx' 2>/dev/null
+  pkill -u "$(id -u)" -f 'bttx-spectrum' 2>/dev/null   # スペアナ表示とその音声取り込み
   load_conf
   if [ -n "$BT_MAC" ]; then
     timeout 10 bluetoothctl disconnect "$BT_MAC" >/dev/null 2>&1
@@ -275,7 +279,25 @@ render() {
     echo "$NOTE"
   fi
   echo
-  printf '%s' "p:ペア r:再接続 w:Wi-Fi m:計測 q:終了"
+  printf '%s' "p:ペア r:再接続 w:Wi-Fi m:計測 d:表示 q:終了"
+}
+
+# スペクトラムアナライザー表示に切り替える。戻り値 1 = 表示中に終了キーが押された。
+do_spectrum() {
+  local rc
+  if [ ! -x "$SPECTRUM" ] || ! command -v python3 >/dev/null 2>&1; then
+    NOTE="スペアナ表示を使えません (python3 が必要)"
+    return 0
+  fi
+  "$SPECTRUM"
+  rc=$?
+  if [ "$rc" -eq 10 ]; then
+    return 1
+  fi
+  if [ "$rc" -ne 0 ]; then
+    NOTE="スペアナ表示が異常終了しました ($rc)"
+  fi
+  return 0
 }
 
 do_pair() {
@@ -339,6 +361,10 @@ ui_loop() {
         toggle_wifi ;;
       m|M)
         do_measure
+        prev="" ;;
+      d|D|' ')
+        NOTE=""
+        do_spectrum || break
         prev="" ;;
     esac
   done
