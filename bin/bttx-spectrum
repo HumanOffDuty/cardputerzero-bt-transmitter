@@ -1,25 +1,30 @@
 #!/usr/bin/env python3
 # bttx-spectrum — スペクトラムアナライザー表示 (bttx-app の d キーから呼ばれる)
 #
-# ランチャー内蔵ターミナル (45 桁 x 10 行) に、転送中の音を昔のカーオーディオ風に表示する。
-#   表示: SPECTRUM (バー + ピークホールド) → MIRROR (上下対称) → LEVEL (左右レベルメーター)
-#   キー: q / ESC = アプリを終了、それ以外のキー = 次の表示へ (最後の次は状態画面に戻る)
+# 転送中の音を、1990 年代のカーオーディオの FL 管表示風に表示する。
+#   濃い紫の背景に、青白い細かい段のバー、赤いピークの点、ドット文字。
+#   キー: q / ESC = アプリを終了、それ以外のキー = 状態画面に戻る
 #
 # 仕組み:
-#   転送プロセス (bttx-forward) が状態ファイルに書いた USB 入力 (SOURCE=) を pw-record で
-#   もう 1 本取り出し、このプログラムの中で周波数ごとの強さを計算する。転送には手を加えない。
+#   音  : 転送プロセス (bttx-forward) が状態ファイルに書いた USB 入力 (SOURCE=) を pw-record で
+#         もう 1 本取り出し、このプログラムの中で周波数ごとの強さを計算する。転送には手を加えない。
+#   画面: 端末の文字色では紫の背景などを出せないので、画面 (/dev/fb0) に直接描く。
+#         ランチャーは変化した部分だけを描き直すので、端末を空にしておけば表示領域を借りられる。
+#         終了時は元の画面に戻す。画面に直接描けない環境では、端末の文字で簡易表示する。
 #   追加のパッケージは使わない (Python 標準ライブラリのみ)。
 #
 # 終了コード: 0 = 状態画面に戻る / 10 = アプリの終了を求められた
 import array
 import math
+import mmap
 import os
 import select
 import signal
+import struct
 import subprocess
 import sys
 import time
-from operator import add, mul
+from operator import add
 
 try:
     import termios
@@ -35,13 +40,9 @@ RATE = 48000
 KEEP_FRAMES = 2048                 # 手元に残す長さ (約 43ms)
 KEEP_BYTES = KEEP_FRAMES * 4       # 16bit ステレオ
 N_FFT = 256
-BANDS = 14
 F_LOW, F_HIGH = 50.0, 16000.0      # 両端のバーの中心周波数
 SPLIT_HZ = 1400.0                  # これより下のバーは間引いた信号から求める
-SEGMENTS = 8                       # バーの段数
 RANGE_DB = 28.0                    # バー全体で表す幅
-METER_CELLS = 40                   # レベルメーターの目盛り数
-METER_MIN_DB = -48.0
 
 RUN_DIR = os.path.join(os.environ.get("XDG_RUNTIME_DIR") or "/run/user/%d" % os.getuid(), "bttx")
 PWRECORD = os.environ.get("BTTX_PWRECORD", "pw-record")
@@ -50,8 +51,16 @@ try:
 except ValueError:
     FPS = 15
 
-STYLES = ("SPECTRUM", "MIRROR", "LEVEL")
-# 転送していないときに、表示名の右に出す理由 (転送プロセスの状態 → 文言)
+# 転送プロセスの状態 → 画面左上に出す文字 (ドット文字は英数字のみ)
+STATE_TEXT = {
+    "streaming": "BT AUDIO",
+    "wait_usb": "NO USB",
+    "no_mac": "NO PAIR",
+    "bt_connecting": "CONNECT",
+    "bt_failed": "NO PHONES",
+    "wait_audio": "WAIT",
+}
+# 同、端末の文字で表示するとき用
 IDLE_HINTS = {
     "streaming": "",
     "wait_usb": " (USB 未接続)",
@@ -59,13 +68,6 @@ IDLE_HINTS = {
     "bt_connecting": " (イヤホン接続中)",
     "bt_failed": " (イヤホン未接続)",
 }
-
-# 色 (端末の 16 色)。段の位置 (1 = 一番下) → 色番号
-GREEN, YELLOW, RED, CYAN, MAGENTA, WHITE, DIM = "32", "33", "31", "36", "35", "97", "90"
-BAR_COLORS = (GREEN, GREEN, GREEN, GREEN, GREEN, YELLOW, YELLOW, RED)
-MIRROR_COLORS = (CYAN, CYAN, MAGENTA, RED)         # 中央からの距離 1..4
-LIT = "▄▄"                               # 点灯している段 (下半分のブロック 2 個)
-PEAK = "▁▁"                              # ピークの印 (下端の細い線)
 
 
 # ---------------------------------------------------------------
@@ -119,10 +121,10 @@ def halve(x):
 
 
 class Analyzer:
-    def __init__(self):
+    def __init__(self, bands):
         self.fft = FFT(N_FFT)
-        ratio = (F_HIGH / F_LOW) ** (1.0 / (BANDS - 1))
-        self.centers = [F_LOW * ratio ** i for i in range(BANDS)]
+        ratio = (F_HIGH / F_LOW) ** (1.0 / (bands - 1))
+        self.centers = [F_LOW * ratio ** i for i in range(bands)]
         edge = math.sqrt(ratio)
         # 低い側: 1/8 に間引いた信号 (6kHz) / 高い側: そのままの信号 (48kHz)
         low_hz = RATE / 8.0 / N_FFT
@@ -142,7 +144,7 @@ class Analyzer:
                 last = first + 1
             last = min(last, N_FFT // 2)
             self.plan.append((low, first, last, ref_low if low else ref_high))
-        self.smooth = [0.0] * BANDS
+        self.smooth = [0.0] * bands
 
     def bands_db(self, mono):
         """mono: 長さ KEEP_FRAMES の list。各バーの強さ (dB、最大振幅のサイン波 = 0) を返す。"""
@@ -154,14 +156,6 @@ class Analyzer:
             s = self.smooth[i] = 0.45 * self.smooth[i] + 0.55 * p
             out.append(10.0 * math.log10(s) if s > 1e-12 else -120.0)
         return out
-
-
-def channel_db(samples):
-    """1 チャンネルぶんの実効値 (dB、最大振幅のサイン波 = 0)。"""
-    if not samples:
-        return -120.0
-    mean = sum(map(mul, samples, samples)) / float(len(samples))
-    return 10.0 * math.log10(mean / (32768.0 * 32768.0 / 2.0)) if mean > 1e-3 else -120.0
 
 
 class Ballistics:
@@ -236,8 +230,8 @@ class Capture:
             del self.buf[:extra // 4 * 4]      # 4 バイト (1 フレーム) 単位で捨てる
         self.last_data = now
 
-    def frames(self, now):
-        """直近 KEEP_FRAMES フレームを (左, 右) の array で返す。音が来ていなければ None。"""
+    def mono(self, now):
+        """直近 KEEP_FRAMES フレームの左右の和を list で返す。音が来ていなければ None。"""
         if not self.proc or now - self.last_data > 0.3:
             return None
         usable = len(self.buf) // 4 * 4
@@ -248,7 +242,7 @@ class Capture:
             pcm.byteswap()
         if len(pcm) < KEEP_FRAMES * 2:
             pcm = array.array("h", bytes(KEEP_BYTES - len(pcm) * 2)) + pcm
-        return pcm[0::2], pcm[1::2]
+        return list(map(add, pcm[0::2], pcm[1::2]))
 
     def stop(self):
         proc, self.proc = self.proc, None
@@ -271,18 +265,22 @@ class Capture:
 
 
 def read_status():
-    """状態ファイルから (状態, USB 入力のノード名) を読む。"""
-    state = source = ""
+    """状態ファイルから (状態, コーデック, USB 入力のノード名) を読む。"""
+    state = codec = source = ""
     try:
         with open(os.path.join(RUN_DIR, "status"), encoding="utf-8", errors="replace") as f:
             for line in f:
                 if line.startswith("STATE="):
                     state = line[6:].strip()
+                elif line.startswith("CODEC="):
+                    codec = line[6:].strip()
                 elif line.startswith("SOURCE="):
                     source = line[7:].strip()
     except OSError:
         pass
-    return state, (source if state == "streaming" else "")
+    if state != "streaming":
+        codec = source = ""
+    return state, codec, source
 
 
 # ---------------------------------------------------------------
@@ -292,7 +290,6 @@ class Keys:
     def __init__(self):
         self.fd = sys.stdin.fileno()
         self.saved = None
-        self.closed = False
 
     def start(self):
         if termios and os.isatty(self.fd):
@@ -308,14 +305,13 @@ class Keys:
             self.saved = None
 
     def read(self):
-        """'quit' / 'next' / None を返す。1 回の読み取りにつき 1 つだけ (押しっぱなしで飛びすぎないように)。"""
+        """'quit' (アプリを終了) か 'back' (状態画面に戻る) を返す。"""
         try:
             data = os.read(self.fd, 64)
         except OSError:
             data = b""
         if not data:
-            self.closed = True      # 入力が閉じられた。アプリ本体に判断を任せる
-            return "back"
+            return "back"           # 入力が閉じられた。アプリ本体に判断を任せる
         first = data[0:1]
         if first in (b"q", b"Q", b"\x03"):
             return "quit"
@@ -327,122 +323,375 @@ class Keys:
                 os.read(self.fd, 64)
             except OSError:
                 pass
-        return "next"
+        return "back"
 
 
 # ---------------------------------------------------------------
-# 画面
+# 画面 1: 画面に直接描く (FL 管表示風)
 # ---------------------------------------------------------------
-def width(text):
-    """画面上の桁数 (日本語などは 2 桁)。"""
-    return sum(1 if ord(ch) < 0x2e80 else 2 for ch in text)
+# 5x7 ドットの文字 (各行 5 ビット、左が上位)
+FONT = {
+    " ": (0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00),
+    "-": (0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00),
+    ".": (0x00, 0x00, 0x00, 0x00, 0x00, 0x0C, 0x0C),
+    ":": (0x00, 0x0C, 0x0C, 0x00, 0x0C, 0x0C, 0x00),
+    "/": (0x00, 0x01, 0x02, 0x04, 0x08, 0x10, 0x00),
+    "0": (0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E),
+    "1": (0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E),
+    "2": (0x0E, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1F),
+    "3": (0x1F, 0x02, 0x04, 0x02, 0x01, 0x11, 0x0E),
+    "4": (0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02),
+    "5": (0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E),
+    "6": (0x06, 0x08, 0x10, 0x1E, 0x11, 0x11, 0x0E),
+    "7": (0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08),
+    "8": (0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E),
+    "9": (0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x0C),
+    "A": (0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11),
+    "B": (0x1E, 0x11, 0x11, 0x1E, 0x11, 0x11, 0x1E),
+    "C": (0x0E, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0E),
+    "D": (0x1E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x1E),
+    "E": (0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x1F),
+    "F": (0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x10),
+    "G": (0x0E, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0F),
+    "H": (0x11, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11),
+    "I": (0x0E, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E),
+    "J": (0x07, 0x02, 0x02, 0x02, 0x02, 0x12, 0x0C),
+    "K": (0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11),
+    "L": (0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1F),
+    "M": (0x11, 0x1B, 0x15, 0x15, 0x11, 0x11, 0x11),
+    "N": (0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11),
+    "O": (0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E),
+    "P": (0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10, 0x10),
+    "Q": (0x0E, 0x11, 0x11, 0x11, 0x15, 0x12, 0x0D),
+    "R": (0x1E, 0x11, 0x11, 0x1E, 0x14, 0x12, 0x11),
+    "S": (0x0F, 0x10, 0x10, 0x0E, 0x01, 0x01, 0x1E),
+    "T": (0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04),
+    "U": (0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E),
+    "V": (0x11, 0x11, 0x11, 0x11, 0x11, 0x0A, 0x04),
+    "W": (0x11, 0x11, 0x11, 0x15, 0x15, 0x1B, 0x11),
+    "X": (0x11, 0x11, 0x0A, 0x04, 0x0A, 0x11, 0x11),
+    "Y": (0x11, 0x11, 0x0A, 0x04, 0x04, 0x04, 0x04),
+    "Z": (0x1F, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1F),
+}
+
+
+def rgb565(r, g, b):
+    return struct.pack("<H", ((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3))
 
 
 def freq_label(hz):
     if hz < 1000:
         return "%d" % (round(hz / 10.0) * 10 if hz >= 100 else round(hz))
     k = hz / 1000.0
-    return ("%.1fk" % k).replace(".0k", "k") if k < 10 else "%dk" % round(k)
+    return ("%.1fK" % k).replace(".0K", "K") if k < 10 else "%dK" % round(k)
 
 
-class Screen:
+def fb_geometry(device):
+    """画面の (幅, 高さ, 1 画素のビット数, 1 行のバイト数) を返す。分からなければ None。"""
+    forced = os.environ.get("BTTX_FB_GEOMETRY")      # テスト用: 幅x高さxビット数x行バイト数
+    try:
+        if forced:
+            w, h, bpp, stride = (int(v) for v in forced.split("x"))
+            return w, h, bpp, stride
+        base = "/sys/class/graphics/%s/" % os.path.basename(os.path.realpath(device))
+        with open(base + "virtual_size") as f:
+            w, h = (int(v) for v in f.read().strip().split(","))
+        with open(base + "bits_per_pixel") as f:
+            bpp = int(f.read().strip())
+        with open(base + "stride") as f:
+            stride = int(f.read().strip())
+        return w, h, bpp, stride
+    except (OSError, ValueError):
+        return None
+
+
+class FlDisplay:
+    """画面 (/dev/fb0) に直接描く、FL 管表示風のスペクトラムアナライザー。"""
+
+    W, H = 320, 150            # 借りる領域 (ランチャーの端末と同じ)
+    TOP = 20                   # 領域の上端 (その上はランチャーの時計や電池の表示)
+    BANDS = 20                 # バーの本数
+    SEGMENTS = 24              # バーの段数
+    CELL_W, CELL_H = 14, 4     # 1 段ぶんの大きさ (すき間を含む)
+    BAR_X = 20                 # 一番左のバーの x
+    BAR_BOTTOM = 126           # バーの下端の y
+    TEXT_Y, TEXT_X = 3, 8      # 上の文字行 (ドット 2x2、3 画素間隔)
+    TEXT_CHARS = 17
+
+    # 色。FL 管はフィルター越しに見るので、背景は濃い紫、発光は青白い。
+    BG = rgb565(34, 14, 62)
+    GHOST = rgb565(54, 32, 98)             # 消えている段や点 (うっすら見える)
+    LIT = rgb565(214, 236, 255)
+    LIT_EDGE = rgb565(130, 190, 255)
+    LIT_HALO = rgb565(62, 72, 160)         # 発光のにじみ
+    LIT_HALO2 = rgb565(50, 46, 120)
+    PEAK = rgb565(255, 96, 80)
+    PEAK_EDGE = rgb565(220, 50, 60)
+    PEAK_HALO = rgb565(110, 30, 70)
+    PEAK_HALO2 = rgb565(70, 22, 60)
+    LABEL = rgb565(120, 150, 230)
+    HINT = rgb565(96, 84, 160)
+
+    def __init__(self, out):
+        self.out = out
+        self.fd = -1
+        self.map = None
+        self.saved = None
+        self.stride = self.W * 2
+        self.frame = None              # いま表示している内容 (領域ぶん)
+        self.shown = None              # 各段の状態 (0 = 消灯, 1 = 点灯, 2 = ピーク)
+        self.text = None
+        self.next_full = 0.0
+        self.frames = 0                # 描いたコマ数
+        self.repairs = 0               # 他のものに上書きされて描き直した回数
+        self.started = 0.0
+        self.sprites = self._make_sprites()
+
+    # --- 準備と片付け ---
+    def start(self):
+        """画面に直接描けるなら True。描けないなら False (呼び出し側が文字表示に切り替える)。"""
+        device = (os.environ.get("BTTX_FB_DEVICE") or os.environ.get("APPLAUNCH_LINUX_FBDEV_DEVICE")
+                  or "/dev/fb0")
+        geometry = fb_geometry(device)
+        if not geometry:
+            return False
+        w, h, bpp, stride = geometry
+        if bpp != 16 or w < self.W or h < self.TOP + self.H or stride < w * 2:
+            return False
+        try:
+            self.fd = os.open(device, os.O_RDWR)
+            self.map = mmap.mmap(self.fd, stride * h)
+        except (OSError, ValueError):
+            self.stop()
+            return False
+        self.stride = stride
+        # 端末を空にして、ランチャーが描き終えるのを待ってから領域を借りる
+        self.out.write(b"\x1b[0m\x1b[?25l\x1b[H\x1b[2J")
+        self.out.flush()
+        time.sleep(0.25)
+        self.saved = [bytes(self.map[self._offset(0, y):self._offset(0, y) + self.W * 2])
+                      for y in range(self.H)]
+        self.frame = self._background()
+        self.shown = [[0] * self.SEGMENTS for _ in range(self.BANDS)]
+        self.started = time.monotonic()
+        self._full()
+        return True
+
+    def _write_stats(self):
+        """調査用に、描いたコマ数と描き直した回数を 1 行だけ残す。"""
+        if not self.frames:
+            return
+        try:
+            seconds = time.monotonic() - self.started
+            with open(os.path.join(RUN_DIR, "spectrum.log"), "w") as f:
+                f.write("seconds=%.1f frames=%d fps=%.1f repairs=%d\n"
+                        % (seconds, self.frames, self.frames / max(seconds, 0.1), self.repairs))
+        except OSError:
+            pass
+
+    def stop(self):
+        self._write_stats()
+        if self.map is not None:
+            if self.saved:
+                try:
+                    for y, row in enumerate(self.saved):      # 借りる前の画面に戻す
+                        off = self._offset(0, y)
+                        self.map[off:off + len(row)] = row
+                except (ValueError, OSError):
+                    pass
+            try:
+                self.map.close()
+            except (ValueError, OSError):
+                pass
+            self.map = None
+        if self.fd >= 0:
+            try:
+                os.close(self.fd)
+            except OSError:
+                pass
+            self.fd = -1
+        try:
+            self.out.write(b"\x1b[0m\x1b[?25h\x1b[H\x1b[2J")
+            self.out.flush()
+        except OSError:
+            pass
+
+    # --- 描画の部品 ---
+    def _offset(self, x, y):
+        return (self.TOP + y) * self.stride + x * 2
+
+    def _make_sprites(self):
+        """1 段ぶん (14x4 画素) の絵を、消灯 / 点灯 / ピークの 3 種類作っておく。"""
+        def cell(core, edge, halo, halo2):
+            body = self.BG + halo + edge + core * 8 + edge + halo + self.BG
+            gap = self.BG * 2 + halo2 * 10 + self.BG * 2
+            return (body, body, body, gap)
+        dark = self.BG * 2 + self.GHOST * 10 + self.BG * 2
+        return (
+            (dark, dark, dark, self.BG * self.CELL_W),
+            cell(self.LIT, self.LIT_EDGE, self.LIT_HALO, self.LIT_HALO2),
+            cell(self.PEAK, self.PEAK_EDGE, self.PEAK_HALO, self.PEAK_HALO2),
+        )
+
+    def _put(self, x, y, data):
+        """領域内の (x, y) から data (画素の並び) を、手元の絵と画面の両方に書く。"""
+        pos = (y * self.W + x) * 2
+        self.frame[pos:pos + len(data)] = data
+        off = self._offset(x, y)
+        self.map[off:off + len(data)] = data
+
+    def _small_text(self, frame, x, y, text, color):
+        """1 画素 = 1 ドットの小さい文字を frame に描く (目盛りと操作の案内)。"""
+        for ch in text:
+            for row, bits in enumerate(FONT.get(ch, FONT[" "])):
+                for col in range(5):
+                    if bits & (0x10 >> col):
+                        pos = ((y + row) * self.W + x + col) * 2
+                        frame[pos:pos + 2] = color
+            x += 6
+
+    def _background(self):
+        """動かない部分 (背景、消灯している段、目盛り、案内) を描いた絵を作る。"""
+        frame = bytearray(self.BG * (self.W * self.H))
+        dark = self.sprites[0]
+        for band in range(self.BANDS):
+            x = self.BAR_X + band * self.CELL_W
+            for seg in range(self.SEGMENTS):
+                y = self.BAR_BOTTOM - (seg + 1) * self.CELL_H
+                for row in range(self.CELL_H):
+                    pos = ((y + row) * self.W + x) * 2
+                    frame[pos:pos + self.CELL_W * 2] = dark[row]
+        ratio = (F_HIGH / F_LOW) ** (1.0 / (self.BANDS - 1))
+        for band in range(0, self.BANDS, 3):
+            label = freq_label(F_LOW * ratio ** band)
+            center = self.BAR_X + band * self.CELL_W + self.CELL_W // 2
+            self._small_text(frame, center - len(label) * 3, 130, label, self.LABEL)
+        hint = "ANY KEY:BACK  Q:QUIT"
+        self._small_text(frame, (self.W - len(hint) * 6) // 2, 141, hint, self.HINT)
+        return frame
+
+    def _draw_text(self, left, right):
+        """上の文字行を描く。5x7 ドットの文字で、消えている点もうっすら見せる。"""
+        line = left[:self.TEXT_CHARS]
+        room = self.TEXT_CHARS - len(line) - 1
+        if right and room >= len(right):
+            line += " " * (self.TEXT_CHARS - len(line) - len(right)) + right
+        line = line.ljust(self.TEXT_CHARS)
+        dot_lit, dot_dark = self.LIT * 2, self.GHOST * 2
+        for row in range(7):
+            pixels = bytearray(self.BG * self.W)
+            for index, ch in enumerate(line):
+                bits = FONT.get(ch, FONT[" "])[row]
+                for col in range(5):
+                    x = self.TEXT_X + index * 18 + col * 3
+                    pixels[x * 2:x * 2 + 4] = dot_lit if bits & (0x10 >> col) else dot_dark
+            for sub in (0, 1):
+                self._put(0, self.TEXT_Y + row * 3 + sub, pixels)
+
+    def _full(self):
+        """領域全体を描き直す (ランチャーが上から何か描いた場合の回復を兼ねる)。"""
+        row_bytes = self.W * 2
+        for y in range(self.H):
+            off = self._offset(0, y)
+            self.map[off:off + row_bytes] = self.frame[y * row_bytes:(y + 1) * row_bytes]
+
+    # --- 1 コマ描く ---
+    def draw(self, bars, state, codec, now):
+        text = (STATE_TEXT.get(state, "NO SIGNAL"),
+                "".join(ch for ch in codec.upper().replace("_", "-") if ch in FONT)[:8])
+        if text != self.text:
+            self.text = text
+            self._draw_text(*text)
+        sprites, shown = self.sprites, self.shown
+        for band in range(self.BANDS):
+            level = int(bars.value[band] + 0.5)
+            peak = int(bars.peak[band] + 0.5)
+            column = shown[band]
+            x = self.BAR_X + band * self.CELL_W
+            for seg in range(self.SEGMENTS):
+                kind = 1 if seg < level else 2 if seg == peak - 1 else 0
+                if column[seg] != kind:
+                    column[seg] = kind
+                    y = self.BAR_BOTTOM - (seg + 1) * self.CELL_H
+                    sprite = sprites[kind]
+                    for row in range(self.CELL_H):
+                        self._put(x, y + row, sprite[row])
+        self.frames += 1
+        if self._overwritten(now):
+            self.repairs += 1
+            self._full()
+
+    def _overwritten(self, now):
+        """ランチャーなど他のものが領域の上に描いていたら True (描き直しが必要)。"""
+        if self.stride == self.W * 2:
+            # 画面の内容を読み戻して、手元の絵と比べる (1 回の比較で済むので毎コマ行う)
+            start = self._offset(0, 0)
+            return self.map[start:start + len(self.frame)] != self.frame
+        if now >= self.next_full:          # 1 行ずつ比べるのは重いので、定期的に描き直す
+            self.next_full = now + 2.0
+            return True
+        return False
+
+
+# ---------------------------------------------------------------
+# 画面 2: 端末の文字で描く (画面に直接描けない環境用の簡易表示)
+# ---------------------------------------------------------------
+def width(text):
+    """画面上の桁数 (日本語などは 2 桁)。"""
+    return sum(1 if ord(ch) < 0x2e80 else 2 for ch in text)
+
+
+class TextDisplay:
+    BANDS = 14
+    SEGMENTS = 8
+    LIT = "\x1b[0;94m▄▄"       # 明るい青の段
+    PEAK = "\x1b[0;91m▁▁"      # 赤いピークの線
+
     def __init__(self, out):
         self.out = out
         self.rows = [None] * 10
-        self.pending = []
 
-    def reset(self):
-        self.rows = [None] * 10
-        self.pending.append("\x1b[0m\x1b[H\x1b[2J")
+    def start(self):
+        self.out.write(b"\x1b[0m\x1b[?25l\x1b[H\x1b[2J")
+        ratio = (F_HIGH / F_LOW) ** (1.0 / (self.BANDS - 1))
+        row = [" "] * 44
+        for band in range(0, self.BANDS, 2):
+            text = freq_label(F_LOW * ratio ** band).lower()
+            row[1 + 3 * band:1 + 3 * band + len(text)] = text
+        self.labels = "".join(row).rstrip()
+        return True
 
-    def put(self, row, text):
-        """row (0 始まり) の内容を text にする。前回と同じなら何も送らない。"""
-        if self.rows[row] != text:
-            self.rows[row] = text
-            self.pending.append("\x1b[%d;1H%s\x1b[0m\x1b[K" % (row + 1, text))
-
-    def flush(self):
-        if self.pending:
-            data = "".join(self.pending).encode("utf-8")
-            self.pending = []
-            self.out.write(data)
+    def stop(self):
+        try:
+            self.out.write(b"\x1b[0m\x1b[?25h\x1b[H\x1b[2J")
             self.out.flush()
+        except OSError:
+            pass
 
-
-def paint(cells):
-    """[(色番号 or None, 文字列), ...] を、色の切り替えを最小限にして 1 行の文字列にする。"""
-    parts = []
-    current = None
-    for color, text in cells:
-        if color != current and text.strip(" "):
-            parts.append("\x1b[0;%sm" % color if color else "\x1b[0m")
-            current = color
-        parts.append(text)
-    return "".join(parts).rstrip(" ")
-
-
-def spectrum_rows(bars, mirror):
-    """バー表示の 8 行ぶんを作る。bars.value / bars.peak は 0..SEGMENTS。"""
-    rows = []
-    for row in range(SEGMENTS):
-        cells = [(None, " ")]
-        for i in range(BANDS):
-            if mirror:
-                # 中央 (4 行目と 5 行目の間) から上下に伸ばす
-                dist = 4 - row if row < 4 else row - 3
-                level = int(bars.value[i] / 2.0 + 0.5)
-                peak = int(bars.peak[i] / 2.0 + 0.5)
-                color = MIRROR_COLORS[dist - 1]
-            else:
-                dist = SEGMENTS - row
-                level = int(bars.value[i] + 0.5)
-                peak = int(bars.peak[i] + 0.5)
-                color = BAR_COLORS[dist - 1]
-            if dist <= level:
-                cells.append((color, LIT))
-            elif peak == dist:
-                cells.append((WHITE, PEAK))
-            else:
-                cells.append((None, "  "))
-            cells.append((None, " "))
-        rows.append(paint(cells))
-    return rows
-
-
-def meter_row(value, peak):
-    """レベルメーター 1 行ぶん。value / peak は 0..METER_CELLS。"""
-    level = int(value + 0.5)
-    mark = int(peak + 0.5)
-    cells = []
-    for cell in range(1, METER_CELLS + 1):
-        db = METER_MIN_DB + cell * (-METER_MIN_DB / METER_CELLS)
-        color = RED if db > -3.0 else YELLOW if db > -12.0 else GREEN
-        if cell <= level:
-            cells.append((color, "|"))
-        elif cell == mark:
-            cells.append((WHITE, "|"))
-        else:
-            cells.append((DIM, "."))
-    return paint(cells)
-
-
-def label_row(analyzer):
-    row = [" "] * 44
-    for i in range(0, BANDS, 2):
-        text = freq_label(analyzer.centers[i])
-        col = 1 + 3 * i
-        row[col:col + len(text)] = text
-    return "".join(row).rstrip()
-
-
-def scale_row():
-    row = [" "] * 44
-    for db in (-40, -30, -20, -10, 0):
-        cell = int(round((db - METER_MIN_DB) * METER_CELLS / -METER_MIN_DB))
-        text = "%d" % db if db else "0dB"
-        col = 2 + cell - (len(text) if db else 1)
-        row[col:col + len(text)] = text
-    return "".join(row).rstrip()
+    def draw(self, bars, state, codec, now):
+        lines = []
+        for row in range(self.SEGMENTS):
+            dist = self.SEGMENTS - row
+            cells = []
+            for band in range(self.BANDS):
+                if dist <= int(bars.value[band] + 0.5):
+                    cells.append(self.LIT)
+                elif dist == int(bars.peak[band] + 0.5):
+                    cells.append(self.PEAK)
+                else:
+                    cells.append("  ")
+            lines.append((" " + " ".join(cells)).rstrip(" "))
+        left = "SPECTRUM" + IDLE_HINTS.get(state, " (音声なし)")
+        lines.append(self.labels)
+        lines.append(left + " " * (26 - width(left)) + "他キー:戻る q:終了")
+        pending = []
+        for index, text in enumerate(lines):
+            if self.rows[index] != text:        # 変わった行だけ送る
+                self.rows[index] = text
+                pending.append("\x1b[%d;1H%s\x1b[0m\x1b[K" % (index + 1, text))
+        if pending:
+            self.out.write("".join(pending).encode("utf-8"))
+            self.out.flush()
 
 
 # ---------------------------------------------------------------
@@ -451,28 +700,31 @@ def scale_row():
 def run(out):
     keys = Keys()
     capture = Capture()
-    analyzer = Analyzer()
-    screen = Screen(out)
-    bars = Ballistics(BANDS, fall=18.0, peak_fall=8.0)
-    meter = Ballistics(2, fall=60.0, peak_fall=25.0)
-    labels = label_row(analyzer)
-    scale = scale_row()
+    display = None
+    if os.environ.get("BTTX_SPECTRUM_TEXT") != "1":
+        display = FlDisplay(out)
+        if not display.start():
+            display = None
+    if display is None:
+        display = TextDisplay(out)
+        display.start()
+    analyzer = Analyzer(display.BANDS)
+    segments = display.SEGMENTS
+    # 一番上まで上がったバーが約 0.45 秒で落ちきる速さ
+    bars = Ballistics(display.BANDS, fall=segments * 2.2, peak_fall=segments * 1.0)
 
-    style = 0
     ceiling = -30.0          # バーの一番上が表す強さ (dB)。音量に合わせて動かす
-    state = ""
+    state = codec = ""
     next_status = 0.0
     frame_time = 1.0 / FPS
     next_frame = time.monotonic()
     last = next_frame
 
     keys.start()
-    out.write(b"\x1b[?25l")
-    screen.reset()
     try:
         while True:
             now = time.monotonic()
-            fds = [] if keys.closed else [keys.fd]
+            fds = [keys.fd]
             if capture.proc:
                 fds.append(capture.fileno())
             try:
@@ -480,16 +732,7 @@ def run(out):
             except InterruptedError:
                 ready = []
             if keys.fd in ready:
-                event = keys.read()
-                if event == "quit":
-                    return EXIT_QUIT
-                if event == "back":
-                    return EXIT_BACK
-                if event == "next":
-                    style += 1
-                    if style >= len(STYLES):
-                        return EXIT_BACK
-                    screen.reset()
+                return EXIT_QUIT if keys.read() == "quit" else EXIT_BACK
             if capture.proc and capture.fileno() in ready:
                 capture.read(time.monotonic())
 
@@ -502,52 +745,20 @@ def run(out):
 
             if now >= next_status:
                 next_status = now + 1.0
-                state, source = read_status()
+                state, codec, source = read_status()
                 capture.ensure(source, now)
 
-            pcm = capture.frames(now)
-            name = STYLES[style]
-            if name == "LEVEL":
-                if pcm:
-                    levels = [(channel_db(ch[-1024:]) - METER_MIN_DB) * METER_CELLS / -METER_MIN_DB
-                              for ch in pcm]
-                else:
-                    levels = [0.0, 0.0]
-                meter.update([max(0.0, min(float(METER_CELLS), v)) for v in levels], dt)
-                screen.put(0, "")
-                for ch in (0, 1):
-                    line = meter_row(meter.value[ch], meter.peak[ch])
-                    top = 1 + ch * 4
-                    screen.put(top, "LR"[ch] + " " + line)
-                    screen.put(top + 1, "  " + line)
-                screen.put(3, scale)
-                screen.put(4, "")
-                screen.put(7, "")
-                screen.put(8, "")
-            else:
-                if pcm:
-                    dbs = analyzer.bands_db(list(map(add, pcm[0], pcm[1])))
-                else:
-                    dbs = [-120.0] * BANDS
-                ceiling = min(0.0, max(-40.0, max(dbs), ceiling - 6.0 * dt))
-                floor = ceiling - RANGE_DB
-                bars.update([max(0.0, min(float(SEGMENTS), (db - floor) * SEGMENTS / RANGE_DB))
-                             for db in dbs], dt)
-                for row, text in enumerate(spectrum_rows(bars, name == "MIRROR")):
-                    screen.put(row, text)
-                screen.put(8, labels)
-
-            left = name + IDLE_HINTS.get(state, " (音声なし)")
-            screen.put(9, left + " " * (26 - width(left)) + "他キー:切替 q:終了")
-            screen.flush()
+            mono = capture.mono(now)
+            dbs = analyzer.bands_db(mono) if mono else [-120.0] * display.BANDS
+            ceiling = min(0.0, max(-40.0, max(dbs), ceiling - 6.0 * dt))
+            floor = ceiling - RANGE_DB
+            bars.update([max(0.0, min(float(segments), (db - floor) * segments / RANGE_DB))
+                         for db in dbs], dt)
+            display.draw(bars, state, codec, now)
     finally:
         capture.stop()
         keys.stop()
-        try:
-            out.write(b"\x1b[0m\x1b[?25h\x1b[H\x1b[2J")
-            out.flush()
-        except OSError:
-            pass
+        display.stop()
 
 
 def main():
