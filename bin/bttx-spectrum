@@ -15,6 +15,7 @@
 #
 # 終了コード: 0 = 状態画面に戻る / 10 = アプリの終了を求められた
 import array
+import collections
 import math
 import mmap
 import os
@@ -436,14 +437,18 @@ class FlDisplay:
         self.out = out
         self.fd = -1
         self.map = None
-        self.saved = None
+        self.saved = None              # 借りる前の画面 (1 行ずつ)
+        self.saved_screen = b""        # 同、つなげたもの
         self.stride = self.W * 2
         self.frame = None              # いま表示している内容 (領域ぶん)
         self.shown = None              # 各段の状態 (0 = 消灯, 1 = 点灯, 2 = ピーク)
         self.text = None
-        self.next_full = 0.0
+        self.blank = None              # 空の端末の画面 (領域ぶん)。ここに戻ったら描画を再開する
+        self.yielded = False           # True = ランチャーが領域を使っているので描かない
+        self.ours_since = None         # 譲っている間、画面の大半が手元の絵のままになった時刻
+        self.next_check = 0.0
         self.frames = 0                # 描いたコマ数
-        self.repairs = 0               # 他のものに上書きされて描き直した回数
+        self.yields = 0                # ランチャーに領域を譲った回数
         self.started = 0.0
         self.sprites = self._make_sprites()
 
@@ -471,6 +476,13 @@ class FlDisplay:
         time.sleep(0.25)
         self.saved = [bytes(self.map[self._offset(0, y):self._offset(0, y) + self.W * 2])
                       for y in range(self.H)]
+        # 空の端末は 1 色で塗られている。その色 (いちばん多い色) を覚えておく
+        self.saved_screen = b"".join(self.saved)
+        pixels = array.array("H")
+        pixels.frombytes(self.saved_screen)
+        common = collections.Counter(pixels).most_common(1)[0][0]
+        if common != 0:                # 真っ黒は消灯中のロック画面と区別できないので使わない
+            self.blank = array.array("H", [common]).tobytes() * (self.W * self.H)
         self.frame = self._background()
         self.shown = [[0] * self.SEGMENTS for _ in range(self.BANDS)]
         self.started = time.monotonic()
@@ -478,23 +490,23 @@ class FlDisplay:
         return True
 
     def _write_stats(self):
-        """調査用に、描いたコマ数と描き直した回数を 1 行だけ残す。"""
+        """調査用に、描いたコマ数とランチャーに領域を譲った回数を 1 行だけ残す。"""
         if not self.frames:
             return
         try:
             seconds = time.monotonic() - self.started
             with open(os.path.join(RUN_DIR, "spectrum.log"), "w") as f:
-                f.write("seconds=%.1f frames=%d fps=%.1f repairs=%d\n"
-                        % (seconds, self.frames, self.frames / max(seconds, 0.1), self.repairs))
+                f.write("seconds=%.1f frames=%d yields=%d\n" % (seconds, self.frames, self.yields))
         except OSError:
             pass
 
     def stop(self):
         self._write_stats()
         if self.map is not None:
-            if self.saved:
+            # 借りる前の画面に戻す。ランチャーが使っている最中 (ロック画面など) は触らない
+            if self.saved and not self.yielded:
                 try:
-                    for y, row in enumerate(self.saved):      # 借りる前の画面に戻す
+                    for y, row in enumerate(self.saved):
                         off = self._offset(0, y)
                         self.map[off:off + len(row)] = row
                 except (ValueError, OSError):
@@ -617,20 +629,59 @@ class FlDisplay:
                     for row in range(self.CELL_H):
                         self._put(x, y + row, sprite[row])
         self.frames += 1
-        if self._overwritten(now):
-            self.repairs += 1
-            self._full()
 
-    def _overwritten(self, now):
-        """ランチャーなど他のものが領域の上に描いていたら True (描き直しが必要)。"""
+    # --- ランチャーとの画面の譲り合い ---
+    def _read(self):
+        """画面の領域ぶんを読み戻す。"""
         if self.stride == self.W * 2:
-            # 画面の内容を読み戻して、手元の絵と比べる (1 回の比較で済むので毎コマ行う)
             start = self._offset(0, 0)
-            return self.map[start:start + len(self.frame)] != self.frame
-        if now >= self.next_full:          # 1 行ずつ比べるのは重いので、定期的に描き直す
-            self.next_full = now + 2.0
+            return self.map[start:start + self.W * self.H * 2]
+        row_bytes = self.W * 2
+        return b"".join(self.map[self._offset(0, y):self._offset(0, y) + row_bytes]
+                        for y in range(self.H))
+
+    def ready(self, now):
+        """描いてよければ True。ランチャーが領域を使っている間 (ロック画面など) は False。
+
+        ランチャーがこの領域に何か描いたら (= 読み戻した画面が手元の絵と違ったら) 描くのをやめて譲る。
+        上書きし返すと、スリープ後のロック画面などを塗りつぶしてしまうため。
+        画面が空の端末に戻ったら (ロック解除後など) 全体を描き直して再開する。
+        """
+        if not self.yielded:
+            if self._read() == self.frame:
+                return True
+            self.yielded = True
+            self.yields += 1
+            self.ours_since = None
+            self.next_check = 0.0
+        if now < self.next_check:
+            return False
+        self.next_check = now + 0.25
+        screen = self._read()
+        resume = screen == self.blank or screen == self.saved_screen
+        if not resume:
+            # 一部だけ上書きされた状態が 1 秒続いたら、通知などが重なっただけとみなして描き直す
+            if self._mostly_ours(screen):
+                if self.ours_since is None:
+                    self.ours_since = now
+                resume = now - self.ours_since >= 1.0
+            else:
+                self.ours_since = None
+        if resume:
+            self.yielded = False
+            self._full()
             return True
         return False
+
+    def _mostly_ours(self, screen):
+        """画面の半分以上がまだ手元の絵のままなら True。
+
+        小さな通知が一部に重なっただけ、という場合の復帰用 (ロック画面は全体を覆うので当てはまらない)。
+        """
+        row_bytes = self.W * 2
+        same = sum(screen[pos:pos + row_bytes] == self.frame[pos:pos + row_bytes]
+                   for pos in range(0, len(screen), row_bytes))
+        return same * 2 >= self.H
 
 
 # ---------------------------------------------------------------
@@ -667,6 +718,9 @@ class TextDisplay:
             self.out.flush()
         except OSError:
             pass
+
+    def ready(self, now):
+        return True                 # 端末の文字はランチャーが描くので、譲り合いは要らない
 
     def draw(self, bars, state, codec, now):
         lines = []
@@ -715,6 +769,7 @@ def run(out):
 
     ceiling = -30.0          # バーの一番上が表す強さ (dB)。音量に合わせて動かす
     state = codec = ""
+    paused_since = None      # ランチャーに画面を譲り始めた時刻
     next_status = 0.0
     frame_time = 1.0 / FPS
     next_frame = time.monotonic()
@@ -742,6 +797,18 @@ def run(out):
             next_frame = max(next_frame + frame_time, now)
             dt = min(0.25, now - last)
             last = now
+
+            if not display.ready(now):
+                # ランチャーが画面を使っている (スリープ中やロック画面)。分析をやめて待つ。
+                # 長引くようなら音の取り込みも止める (一瞬の通知で止めたり始めたりしないよう 2 秒待つ)
+                if paused_since is None:
+                    paused_since = now
+                elif now - paused_since > 2.0:
+                    capture.stop()
+                    next_status = 0.0
+                next_frame = now + 0.25
+                continue
+            paused_since = None
 
             if now >= next_status:
                 next_status = now + 1.0
