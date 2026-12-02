@@ -52,6 +52,8 @@ rm -f /etc/systemd/system/bttx-gadget.service \
       /etc/systemd/user/bttx-wifi-restore.service \
       /usr/local/bin/bttx-measure \
       /usr/local/bin/bttx-spectrum \
+      /usr/local/bin/bttx-media \
+      /etc/udev/rules.d/90-bttx.rules \
       /usr/local/sbin/bttx-gadget \
       /usr/local/sbin/bttx-pair \
       /usr/local/bin/bttx-pair \

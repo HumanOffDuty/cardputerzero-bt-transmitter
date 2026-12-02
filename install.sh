@@ -43,7 +43,7 @@ id "$TARGET_USER" >/dev/null 2>&1 || die "ユーザー '$TARGET_USER' が存在�
 TARGET_UID=$(id -u "$TARGET_USER")
 
 for f in bin/bttx-gadget bin/bttx-forward bin/bttx-pair bin/bttx-doctor bin/bttx-app \
-         bin/bttx-measure bin/bttx-spectrum \
+         bin/bttx-measure bin/bttx-spectrum bin/bttx-media udev/90-bttx.rules \
          systemd/bttx-gadget.service systemd/bttx-forward.service \
          systemd/bttx-wifi-restore.service \
          wireplumber/90-bttx.conf wireplumber/51-bttx.lua \
@@ -88,7 +88,7 @@ put_file() {
 put_file 755 "$HERE/bin/bttx-gadget"  /usr/local/sbin/bttx-gadget
 
 # 一般ユーザーで動くスクリプト
-for name in bttx-forward bttx-pair bttx-doctor bttx-app bttx-measure bttx-spectrum; do
+for name in bttx-forward bttx-pair bttx-doctor bttx-app bttx-measure bttx-spectrum bttx-media; do
   rm -f "/usr/local/bin/$name"
   if [ "$DEV" = 1 ]; then
     chmod 755 "$HERE/bin/$name"
@@ -112,6 +112,12 @@ mkdir -p /etc/systemd/user
 put_file 644 "$HERE/systemd/bttx-gadget.service"  /etc/systemd/system/bttx-gadget.service
 put_file 644 "$HERE/systemd/bttx-forward.service" /etc/systemd/user/bttx-forward.service
 put_file 644 "$HERE/systemd/bttx-wifi-restore.service" /etc/systemd/user/bttx-wifi-restore.service
+
+# USB メディアキー (/dev/hidgN) に input グループから書き込めるようにする
+if [ -d /etc/udev/rules.d ]; then
+  put_file 644 "$HERE/udev/90-bttx.rules" /etc/udev/rules.d/90-bttx.rules
+  udevadm control --reload 2>/dev/null || true
+fi
 
 # ---------------------------------------------------------------
 # 3. ランチャーへの登録
@@ -186,7 +192,7 @@ fi
 # 7. ユーザーの権限とサービス
 # ---------------------------------------------------------------
 msg "ユーザー '$TARGET_USER' の権限とサービスを設定します"
-for grp in bluetooth audio; do
+for grp in bluetooth audio input; do
   if getent group "$grp" >/dev/null 2>&1; then
     usermod -aG "$grp" "$TARGET_USER"
   fi

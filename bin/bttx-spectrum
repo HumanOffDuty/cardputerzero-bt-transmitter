@@ -265,6 +265,21 @@ class Capture:
             pass
 
 
+def media_flash():
+    """イヤホンで操作した直後 (1.5 秒間) だけ、その操作の名前 (PLAY/PAUSE など) を返す。
+
+    操作を接続先へ中継するプログラム (bttx-media) が残した記録を読む。
+    """
+    try:
+        with open(os.path.join(RUN_DIR, "media")) as f:
+            stamp, text = f.read().split(None, 1)
+        if 0 <= time.time() - float(stamp) < 1.5:
+            return text.strip()
+    except (OSError, ValueError):
+        pass
+    return ""
+
+
 def read_status():
     """状態ファイルから (状態, コーデック, USB 入力のノード名) を読む。"""
     state = codec = source = ""
@@ -608,8 +623,9 @@ class FlDisplay:
             self.map[off:off + row_bytes] = self.frame[y * row_bytes:(y + 1) * row_bytes]
 
     # --- 1 コマ描く ---
-    def draw(self, bars, state, codec, now):
-        text = (STATE_TEXT.get(state, "NO SIGNAL"),
+    def draw(self, bars, state, codec, now, flash=""):
+        # flash: イヤホンで操作した直後だけ、状態の代わりに出す文字 (PLAY/PAUSE など)
+        text = (flash or STATE_TEXT.get(state, "NO SIGNAL"),
                 "".join(ch for ch in codec.upper().replace("_", "-") if ch in FONT)[:8])
         if text != self.text:
             self.text = text
@@ -722,7 +738,7 @@ class TextDisplay:
     def ready(self, now):
         return True                 # 端末の文字はランチャーが描くので、譲り合いは要らない
 
-    def draw(self, bars, state, codec, now):
+    def draw(self, bars, state, codec, now, flash=""):
         lines = []
         for row in range(self.SEGMENTS):
             dist = self.SEGMENTS - row
@@ -735,7 +751,7 @@ class TextDisplay:
                 else:
                     cells.append("  ")
             lines.append((" " + " ".join(cells)).rstrip(" "))
-        left = "SPECTRUM" + IDLE_HINTS.get(state, " (音声なし)")
+        left = "SPECTRUM" + (" [%s]" % flash if flash else IDLE_HINTS.get(state, " (音声なし)"))
         lines.append(self.labels)
         lines.append(left + " " * (26 - width(left)) + "他キー:戻る q:終了")
         pending = []
@@ -821,7 +837,7 @@ def run(out):
             floor = ceiling - RANGE_DB
             bars.update([max(0.0, min(float(segments), (db - floor) * segments / RANGE_DB))
                          for db in dbs], dt)
-            display.draw(bars, state, codec, now)
+            display.draw(bars, state, codec, now, media_flash())
     finally:
         capture.stop()
         keys.stop()

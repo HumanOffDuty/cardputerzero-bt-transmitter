@@ -1,0 +1,3 @@
+# bttx: USB メディアキー (/dev/hidgN) に input グループから書き込めるようにする。
+# イヤホンの操作を接続先へ中継するプログラム (bttx-media) が一般ユーザーで書き込むため。
+KERNEL=="hidg[0-9]*", GROUP="input", MODE="0660"

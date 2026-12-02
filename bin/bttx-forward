@@ -14,6 +14,9 @@ CONF=${BTTX_CONF:-/etc/bttx.conf}
 USER_CONF=${XDG_CONFIG_HOME:-$HOME/.config}/bttx/bttx.conf
 RUN_DIR=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/bttx
 LOOP_PID=""
+MEDIA_PID=""
+# イヤホンの操作 (再生/停止など) を接続先へ中継するプログラム。このスクリプトと同じ場所のものを使う
+MEDIA=${BTTX_MEDIA:-$(dirname "$(readlink -f "$0")")/bttx-media}
 CONNECTED_BY_US=0
 FOUND=""
 
@@ -41,6 +44,7 @@ load_conf() {
   REQUIRE_USB_HOST=1
   USB_SOURCE_NODE=""
   UAC_CARD_ID="UAC1Gadget"
+  USB_MEDIA_KEYS=1
   # shellcheck disable=SC1090
   [ -r "$CONF" ] && . "$CONF"
   # ユーザー側の設定 (bttx-pair を sudo なしで実行したときの登録先) が優先
@@ -177,6 +181,9 @@ stop_loopback() {
 on_exit() {
   trap '' TERM INT HUP
   stop_loopback
+  if [ -n "$MEDIA_PID" ]; then
+    kill "$MEDIA_PID" 2>/dev/null
+  fi
   if [ -n "${BT_MAC:-}" ]; then
     if [ "${BTTX_DISCONNECT_ON_EXIT:-0}" = 1 ] \
        || { [ "$CONNECTED_BY_US" = 1 ] && [ "${DISCONNECT_ON_UNPLUG:-1}" = 1 ]; }; then
@@ -198,6 +205,13 @@ main() {
   done
 
   trap on_exit TERM INT HUP
+
+  # イヤホンの操作の中継を裏で動かす (イヤホンがつながるのを自分で待つ)
+  load_conf
+  if [ "$USB_MEDIA_KEYS" = 1 ] && [ -x "$MEDIA" ] && command -v python3 >/dev/null 2>&1; then
+    "$MEDIA" &
+    MEDIA_PID=$!
+  fi
 
   local told_no_mac=0 told_waiting=0 src sink codec
   while :; do

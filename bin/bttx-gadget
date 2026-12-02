@@ -23,10 +23,13 @@ CONF=/etc/bttx.conf   # sudo で root として呼ばれるため、場所は固
 : "${USB_MANUFACTURER:=M5Stack}"
 : "${USB_PRODUCT:=CardputerZero BT Audio}"
 : "${UAC_CARD_ID:=UAC1Gadget}"
+: "${USB_MEDIA_KEYS:=1}"
 
 CFS=/sys/kernel/config/usb_gadget
 G=$CFS/bttx
 FUNC=$G/functions/uac1.usb0
+# メディアキー (再生/停止、曲送りなど)。イヤホンの操作を接続先へ伝えるのに使う (bttx-media が書き込む)
+HIDF=$G/functions/hid.usb0
 
 msg()  { echo "bttx-gadget: $*"; }
 warn() { echo "bttx-gadget: 警告: $*" >&2; }
@@ -67,10 +70,11 @@ stop() {
     return 0
   fi
   echo "" > "$G/UDC" 2>/dev/null || true
-  rm -f "$G/configs/c.1/uac1.usb0" 2>/dev/null || true
+  rm -f "$G/configs/c.1/uac1.usb0" "$G/configs/c.1/hid.usb0" 2>/dev/null || true
   rmdir "$G/configs/c.1/strings/0x409" 2>/dev/null || true
   rmdir "$G/configs/c.1" 2>/dev/null || true
   rmdir "$FUNC" 2>/dev/null || true
+  rmdir "$HIDF" 2>/dev/null || true
   rmdir "$G/strings/0x409" 2>/dev/null || true
   rmdir "$G" 2>/dev/null || true
   if [ -d "$G" ]; then
@@ -162,6 +166,15 @@ start() {
   put "$G/configs/c.1/MaxPower" 500
   ln -s "$FUNC" "$G/configs/c.1/uac1.usb0"
 
+  local media_keys=0
+  if [ "$USB_MEDIA_KEYS" = 1 ]; then
+    if add_media_keys; then
+      media_keys=1
+    else
+      warn "メディアキー機能を作成できません (カーネルに usb_f_hid が必要)。音声だけで続行します"
+    fi
+  fi
+
   if ! echo "$udc" > "$G/UDC" 2>/dev/null; then
     stop
     DIE_CODE=4 die "UDC '$udc' に接続できません (使用中の可能性)。
@@ -169,6 +182,65 @@ start() {
   fi
 
   msg "USB オーディオガジェットを $udc に接続しました (${UAC_SRATE}Hz / $((UAC_SSIZE * 8))bit)"
+  if [ "$media_keys" = 1 ]; then
+    allow_media_keys
+  fi
+}
+
+# メディアキー用の USB HID ファンクションを作る (USB ヘッドセットのボタンと同じ仕組み)。
+# レポートは 1 バイトで、各ビットが 1 つのキー:
+#   bit0 再生/停止  bit1 次の曲  bit2 前の曲  bit3 停止
+#   bit4 音量 +     bit5 音量 -  bit6 消音    bit7 早送り
+add_media_keys() {
+  mkdir "$HIDF" 2>/dev/null || return 1
+  put "$HIDF/protocol" 0
+  put "$HIDF/subclass" 0
+  put "$HIDF/report_length" 1
+  if [ -e "$HIDF/no_out_endpoint" ]; then
+    put "$HIDF/no_out_endpoint" 1
+  fi
+  # HID レポート定義 (Consumer Control、1 ビット x 8 個)
+  #   05 0C  Usage Page (Consumer)        09 01  Usage (Consumer Control)
+  #   A1 01  Collection (Application)     15 00 / 25 01  値は 0 か 1
+  #   75 01 / 95 08  1 ビット x 8 個
+  #   09 CD 再生/停止  09 B5 次の曲  09 B6 前の曲  09 B7 停止
+  #   09 E9 音量 +     09 EA 音量 -  09 E2 消音    09 B3 早送り
+  #   81 02  Input (Data,Var,Abs)         C0  End Collection
+  if ! printf '\x05\x0c\x09\x01\xa1\x01\x15\x00\x25\x01\x75\x01\x95\x08\x09\xcd\x09\xb5\x09\xb6\x09\xb7\x09\xe9\x09\xea\x09\xe2\x09\xb3\x81\x02\xc0' \
+       > "$HIDF/report_desc" 2>/dev/null; then
+    rmdir "$HIDF" 2>/dev/null || true
+    return 1
+  fi
+  if ! ln -s "$HIDF" "$G/configs/c.1/hid.usb0" 2>/dev/null; then
+    rmdir "$HIDF" 2>/dev/null || true
+    return 1
+  fi
+  return 0
+}
+
+# /dev/hidgN は root しか書けない状態で作られる。転送プロセス (一般ユーザー) が書けるよう、
+# input グループに書き込みを許可する。
+allow_media_keys() {
+  local i dev found=0
+  # udev が後から権限を付け直すことがあるので、落ち着くのを待ってから変更する
+  # (install.sh が入れる udev ルールでも同じ権限になる。ここはルールが無い場合の保険)
+  udevadm settle --timeout=2 2>/dev/null || true
+  for i in 1 2 3 4 5 6 7 8 9 10; do
+    for dev in /dev/hidg*; do
+      [ -c "$dev" ] || continue
+      found=1
+      if ! { chgrp input "$dev" && chmod 660 "$dev"; } 2>/dev/null; then
+        warn "$dev の権限を変更できません (input グループが必要)"
+      fi
+    done
+    if [ "$found" = 1 ]; then
+      msg "メディアキーを有効にしました (イヤホンの操作を接続先へ伝えます)"
+      return 0
+    fi
+    sleep 0.2
+  done
+  warn "/dev/hidg* が現れません。メディアキーは使えません"
+  return 0
 }
 
 status() {
@@ -189,6 +261,11 @@ status() {
     msg "ALSA カード: $UAC_CARD_ID ($(readlink "/proc/asound/$UAC_CARD_ID"))"
   else
     msg "ALSA カード: $UAC_CARD_ID は見つかりません"
+  fi
+  if [ -d "$HIDF" ]; then
+    msg "メディアキー: 有効 ($(ls -l /dev/hidg* 2>/dev/null | awk '{print $1, $4, $NF}' | tr '\n' ' '))"
+  else
+    msg "メディアキー: 無効"
   fi
 }
 

@@ -1,0 +1,169 @@
+#!/usr/bin/env python3
+# bttx-media — イヤホンの操作 (再生/停止、曲送りなど) を接続先 (ゲーム機や PC) へ中継する
+#
+# 転送プロセス (bttx-forward) から起動され、裏で動き続ける。
+#
+# 仕組み:
+#   受け取り: イヤホンの操作は Bluetooth (AVRCP) で本体に届き、BlueZ がキーボードのような
+#             入力デバイス (名前に "AVRCP" を含む) のキーとして見せる。それを読む。
+#   送り出し: 本体は接続先から USB のメディアキー (/dev/hidg0) としても見えている
+#             (bttx-gadget が USB オーディオと一緒に作る)。そこへ同じ操作を書き込む。
+#   追加のパッケージは使わない (Python 標準ライブラリのみ)。
+#
+# 入力デバイスを読むのも /dev/hidg0 に書くのも、input グループの権限で行う。
+import fcntl
+import os
+import select
+import signal
+import struct
+import sys
+import time
+
+RUN_DIR = os.path.join(os.environ.get("XDG_RUNTIME_DIR") or "/run/user/%d" % os.getuid(), "bttx")
+DEVICE_LIST = os.environ.get("BTTX_INPUT_LIST", "/proc/bus/input/devices")
+INPUT_DIR = os.environ.get("BTTX_INPUT_DIR", "/dev/input")
+HIDG = os.environ.get("BTTX_HIDG", "/dev/hidg0")
+
+EVENT = struct.Struct("llHHi")      # struct input_event: 時刻 (秒, マイクロ秒), 種類, コード, 値
+EV_KEY = 1
+EVIOCGRAB = 0x40044590              # 入力デバイスを独占する (他のプログラムが同じキーに反応しないように)
+BUS_BLUETOOTH = "0005"
+
+# 接続先へ送る USB メディアキーのビット (bttx-gadget の HID レポート定義と同じ並び)
+PLAY_PAUSE, NEXT, PREV, STOP, VOL_UP, VOL_DOWN, MUTE, FAST_FORWARD = (1 << n for n in range(8))
+
+# イヤホンから届くキー (Linux のキーコード) → (送るビット, 画面とログに出す名前, スペアナ表示に出す文字)
+KEYS = {
+    164: (PLAY_PAUSE, "再生/停止", "PLAY/PAUSE"),   # KEY_PLAYPAUSE
+    200: (PLAY_PAUSE, "再生/停止", "PLAY/PAUSE"),   # KEY_PLAYCD
+    201: (PLAY_PAUSE, "再生/停止", "PLAY/PAUSE"),   # KEY_PAUSECD
+    207: (PLAY_PAUSE, "再生/停止", "PLAY/PAUSE"),   # KEY_PLAY
+    163: (NEXT, "次の曲", "NEXT"),                  # KEY_NEXTSONG
+    165: (PREV, "前の曲", "PREV"),                  # KEY_PREVIOUSSONG
+    166: (STOP, "停止", "STOP"),                    # KEY_STOPCD
+    115: (VOL_UP, "音量 +", "VOL UP"),              # KEY_VOLUMEUP
+    114: (VOL_DOWN, "音量 -", "VOL DOWN"),          # KEY_VOLUMEDOWN
+    113: (MUTE, "消音", "MUTE"),                    # KEY_MUTE
+    208: (FAST_FORWARD, "早送り", "FF"),            # KEY_FASTFORWARD
+}
+# 再生と停止を区別せず同じ「再生/停止」として送るのは、イヤホン側が接続先の再生状態を知らず、
+# 押すたびに「停止」だけを送ってくることがあるため (区別すると 2 回目で再開できない)。
+
+
+def log(text):
+    print("bttx-media: %s" % text, flush=True)
+
+
+def find_avrcp_device():
+    """BlueZ が作る AVRCP の入力デバイスを探し、/dev/input/eventN のパスを返す。無ければ None。"""
+    try:
+        with open(DEVICE_LIST, encoding="utf-8", errors="replace") as f:
+            blocks = f.read().split("\n\n")
+    except OSError:
+        return None
+    for block in blocks:
+        bus = name = event = ""
+        for line in block.splitlines():
+            if line.startswith("I:"):
+                for field in line.split():
+                    if field.startswith("Bus="):
+                        bus = field[4:]
+            elif line.startswith("N: Name="):
+                name = line[8:].strip().strip('"')
+            elif line.startswith("H: Handlers="):
+                for handler in line[12:].split():
+                    if handler.startswith("event"):
+                        event = handler
+        if bus == BUS_BLUETOOTH and "avrcp" in name.lower() and event:
+            return os.path.join(INPUT_DIR, event), name
+    return None
+
+
+def send(bits):
+    """接続先へ「押した」「離した」を送る。送れたら True。"""
+    try:
+        fd = os.open(HIDG, os.O_WRONLY | os.O_NONBLOCK)
+    except OSError:
+        return False
+    try:
+        os.write(fd, bytes([bits]))
+        time.sleep(0.06)
+        os.write(fd, b"\x00")
+        return True
+    except OSError:
+        return False        # 接続先に認識されていない、など
+    finally:
+        os.close(fd)
+
+
+def note(text):
+    """直近の操作を残す (スペアナ表示が読んで、上の文字行に少しの間だけ出す)。"""
+    try:
+        path = os.path.join(RUN_DIR, "media")
+        with open(path + ".tmp", "w") as f:
+            f.write("%.2f %s\n" % (time.time(), text))
+        os.replace(path + ".tmp", path)
+    except OSError:
+        pass
+
+
+def main():
+    signal.signal(signal.SIGTERM, lambda *args: sys.exit(0))
+    signal.signal(signal.SIGHUP, lambda *args: sys.exit(0))
+    fd = -1
+    warned_hidg = False
+    while True:
+        if fd < 0:
+            found = find_avrcp_device()
+            if not found:
+                time.sleep(2)           # イヤホンがつながるまで待つ
+                continue
+            path, name = found
+            try:
+                fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+            except OSError as error:
+                log("%s を開けません (%s)。input グループに入っているか確認してください" % (path, error.strerror))
+                time.sleep(10)
+                continue
+            try:
+                fcntl.ioctl(fd, EVIOCGRAB, 1)
+            except OSError:
+                pass
+            log("イヤホンの操作を受け付けます: %s (%s)" % (name, path))
+            if not os.path.exists(HIDG) and not warned_hidg:
+                warned_hidg = True
+                log("%s がありません。接続先へは送れません (USB_MEDIA_KEYS=0、または install.sh の再実行が必要)" % HIDG)
+
+        try:
+            select.select([fd], [], [], 5)
+            data = os.read(fd, EVENT.size * 32)
+        except BlockingIOError:
+            continue
+        except (OSError, InterruptedError):
+            data = b""
+        if not data:
+            # イヤホンが切断されて入力デバイスが消えた。次につながるのを待つ
+            os.close(fd)
+            fd = -1
+            log("イヤホンの操作の受け付けを終了しました")
+            time.sleep(1)
+            continue
+        for offset in range(0, len(data) - EVENT.size + 1, EVENT.size):
+            _sec, _usec, kind, code, value = EVENT.unpack_from(data, offset)
+            if kind != EV_KEY or value != 1:        # 押した瞬間だけ扱う
+                continue
+            key = KEYS.get(code)
+            if not key:
+                log("未対応のキー (コード %d) は無視します" % code)
+                continue
+            bits, label, short = key
+            sent = send(bits)
+            log("%s → %s" % (label, "接続先へ送信" if sent else "送信できません (接続先が未接続)"))
+            note(short)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        pass

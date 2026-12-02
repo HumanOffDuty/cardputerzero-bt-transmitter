@@ -6,7 +6,7 @@
 #   終了: 転送停止 → イヤホン切断 → USB オーディオ化を解除 → Wi-Fi を元に戻す
 #         (後始末プロセスが行うので、強制終了されても片付く)
 # キー: p = ペアリング / r = 再接続 / w = Wi-Fi 切替 / m = 送信の詰まりを計測 /
-#       d, スペース = 表示切替 (スペクトラムアナライザー) / q, ESC = 終了
+#       s = 表示切替 (スペクトラムアナライザー) / q, ESC = 終了
 #
 # Wi-Fi について:
 #   本体の無線チップは Wi-Fi と Bluetooth で 2.4GHz を共用しており、Wi-Fi がつながっているだけで
@@ -201,6 +201,7 @@ reaper() {
   stop_forward 0
   pkill -u "$(id -u)" -f 'pw-loopback --name bttx' 2>/dev/null
   pkill -u "$(id -u)" -f 'bttx-spectrum' 2>/dev/null   # スペアナ表示とその音声取り込み
+  pkill -u "$(id -u)" -f 'bttx-media' 2>/dev/null      # イヤホンの操作の中継
   load_conf
   if [ -n "$BT_MAC" ]; then
     timeout 10 bluetoothctl disconnect "$BT_MAC" >/dev/null 2>&1
@@ -279,7 +280,7 @@ render() {
     echo "$NOTE"
   fi
   echo
-  printf '%s' "p:ペア r:再接続 w:Wi-Fi m:計測 d:表示 q:終了"
+  printf '%s' "p:ペア r:再接続 w:Wi-Fi m:計測 s:表示 q:終了"
 }
 
 # スペクトラムアナライザー表示に切り替える。戻り値 1 = 表示中に終了キーが押された。
@@ -362,7 +363,7 @@ ui_loop() {
       m|M)
         do_measure
         prev="" ;;
-      d|D|' ')
+      s|S)
         NOTE=""
         do_spectrum || break
         prev="" ;;
